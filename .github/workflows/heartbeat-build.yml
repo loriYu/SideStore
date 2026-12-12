@@ -9,6 +9,9 @@ concurrency:
   group: ${{ github.ref }}
   cancel-in-progress: true
 
+permissions:
+  contents: write
+
 jobs:
   build:
     name: Build heartbeat fix IPA (macOS)
@@ -92,3 +95,21 @@ jobs:
           path: |
             SideStore-heartbeat-unsigned.ipa
             build/logs/build.log
+
+      # Publish to a Release so the asset can be fetched over github.com
+      # (Actions artifact zip endpoint redirects to a blocked host here).
+      - name: Publish release assets
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          cp build/logs/build.log SideStore-heartbeat-build.log
+          gh release delete heartbeat-build -y --repo "$GITHUB_REPOSITORY" || true
+          gh release create heartbeat-build \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "SideStore heartbeat build" \
+            --notes "iOS 16 lockdown heartbeat fix; unsigned, arm64, min iOS 15.0."
+          gh release upload heartbeat-build \
+            SideStore-heartbeat-unsigned.ipa \
+            SideStore-heartbeat-build.log \
+            --repo "$GITHUB_REPOSITORY"
