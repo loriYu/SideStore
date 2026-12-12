@@ -18,15 +18,13 @@ session is kept for 60 s after the last service call.
 Related upstream: SideStore/SideStore#1406, #1466.
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
----
- DeviceGateway/idevice/IdeviceGateway.swift | 76 ++++++++++++++++++++++
- 1 file changed, 76 insertions(+)
+Runtime diagnostics: log heartbeat thread start, reused session, idle-deadline stop, handshake success, and failure reason.
 
 diff --git a/DeviceGateway/idevice/IdeviceGateway.swift b/DeviceGateway/idevice/IdeviceGateway.swift
-index e9310d0..cca3323 100644
+index e9310d0..8934035 100644
 --- a/DeviceGateway/idevice/IdeviceGateway.swift
 +++ b/DeviceGateway/idevice/IdeviceGateway.swift
-@@ -632,10 +632,86 @@ public final class IdeviceGateway: BaseDeviceGateway, DeviceGatewayAPI, @uncheck
+@@ -632,10 +632,92 @@ public final class IdeviceGateway: BaseDeviceGateway, DeviceGatewayAPI, @uncheck
          if pairingFileType == .rppairing {
              return try performWithService(connect: connectRP, cleanup: cleanup, serviceName: serviceName, action: action)
          } else {
@@ -51,10 +49,13 @@ index e9310d0..cca3323 100644
 +        if !self.heartbeatRunning {
 +            self.heartbeatRunning = true
 +            self.heartbeatReady = false
++            debugLog("[IdeviceGateway] lockdown heartbeat thread starting")
 +            let thread = Thread { self.runLockdownHeartbeat() }
 +            thread.name = "minimuxer.lockdown-heartbeat"
 +            thread.stackSize = 4 * 1024 * 1024
 +            thread.start()
++        } else {
++            debugLog("[IdeviceGateway] lockdown heartbeat session already running")
 +        }
 +
 +        let limit = Date().addingTimeInterval(8)
@@ -81,7 +82,10 @@ index e9310d0..cca3323 100644
 +                    condition.lock()
 +                    let expired = Date() >= self.heartbeatDeadline
 +                    condition.unlock()
-+                    if expired { return }
++                    if expired {
++                        debugLog("[IdeviceGateway] lockdown heartbeat idle deadline reached, stopping")
++                        return
++                    }
 +
 +                    var requested: UInt64 = 0
 +                    if let error = heartbeat_get_marco(client, timeout, &requested) {
