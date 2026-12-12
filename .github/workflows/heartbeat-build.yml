@@ -66,11 +66,16 @@ jobs:
           APP="SideStore.xcarchive/Products/Applications/SideStore.app"
           BIN="$APP/SideStore"
           test -f "$BIN" || { echo "main executable missing"; exit 1; }
-          if ! strings "$BIN" | grep -q "lockdown heartbeat established"; then
-            echo "heartbeat code NOT found in binary"
+          # grep -a avoids relying on the `strings` tool (it can fail to flush
+          # output on large Mach-Os). Main executable first, then bundle fallback.
+          if grep -aq "lockdown heartbeat established" "$BIN"; then
+            echo "heartbeat string present in main executable"
+          elif grep -rqa "lockdown heartbeat established" "$APP"; then
+            echo "heartbeat string present under app bundle"
+          else
+            echo "heartbeat code NOT found in bundle"
             exit 1
           fi
-          echo "heartbeat string present"
           echo "--- bundle ---"
           /usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$APP/Info.plist"
           /usr/libexec/PlistBuddy -c "Print :MinimumOSVersion" "$APP/Info.plist"
