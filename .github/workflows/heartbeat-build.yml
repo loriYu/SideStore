@@ -1,0 +1,89 @@
+name: SideStore Heartbeat Build
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [heartbeat-build]
+
+concurrency:
+  group: ${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build heartbeat fix IPA (macOS)
+    runs-on: xcode-27
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          fetch-depth: 0
+
+      # Mirror build.sh step 3 exactly: init submodules, then apply patches/.
+      # Do not rewrite the heartbeat implementation; patches are applied as-is.
+      - name: Apply upstream patches
+        run: |
+          set -euo pipefail
+          git submodule update --init --recursive
+          for dir in "$PWD"/patches/*/; do
+            name=$(basename "$dir")
+            sub="$PWD/Dependencies/$name"
+            [ -d "$sub" ] || { echo "missing Dependencies/$name"; exit 1; }
+            for p in "$dir"*.patch; do
+              if git -C "$sub" apply --check "$p" 2>/dev/null; then
+                git -C "$sub" apply "$p"
+                echo "applied    $name/$(basename "$p")"
+              elif git -C "$sub" apply --reverse --check "$p" 2>/dev/null; then
+                echo "up to date $name/$(basename "$p")"
+              else
+                echo "patch does not apply: $name/$(basename "$p")"
+                exit 1
+              fi
+            done
+          done
+
+      - name: Install ldid and xcbeautify
+        run: brew install ldid xcbeautify
+
+      - name: Setup Xcode 27.2
+        uses: maxim-lobanov/setup-xcode@v1.6.0
+        with:
+          xcode-version: "27.2"
+
+      # Reuse the project's own Makefile targets: archive -> fakesign -> ipa.
+      - name: Build (make build fakesign ipa)
+        run: |
+          set -o pipefail
+          mkdir -p build/logs
+          NSUnbufferedIO=YES make -B build 2>&1 | tee build/logs/build.log
+          make fakesign 2>&1 | tee -a build/logs/build.log
+          make ipa 2>&1 | tee -a build/logs/build.log
+
+      - name: Verify heartbeat code and binary properties
+        run: |
+          set -euo pipefail
+          APP="SideStore.xcarchive/Products/Applications/SideStore.app"
+          BIN="$APP/SideStore"
+          test -f "$BIN" || { echo "main executable missing"; exit 1; }
+          if ! strings "$BIN" | grep -q "lockdown heartbeat established"; then
+            echo "heartbeat code NOT found in binary"
+            exit 1
+          fi
+          echo "heartbeat string present"
+          echo "--- bundle ---"
+          /usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$APP/Info.plist"
+          /usr/libexec/PlistBuddy -c "Print :MinimumOSVersion" "$APP/Info.plist"
+          /usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$APP/Info.plist"
+          echo "--- arch ---"
+          lipo -info "$BIN"
+
+      - name: Stage final IPA
+        run: cp SideStore.ipa SideStore-heartbeat-unsigned.ipa
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SideStore-heartbeat-ipa
+          path: |
+            SideStore-heartbeat-unsigned.ipa
+            build/logs/build.log
