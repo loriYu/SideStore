@@ -526,7 +526,7 @@ diff --git a/Sources/Services/NetworkIfaceScanner.swift b/Sources/Services/Netwo
 -                        if sa.sa_family == UInt8(AF_INET), let raw = sockaddrIPv4(&sa) {
 +                        if fam == UInt8(AF_INET), let raw = sockaddrIPv4At(cursor, saLen: saLen) {
                              let str = ipv4String(raw)
-+                            result = str
++                            result = str ?? "<unparseable>"
                              if i == Int(RTAX_DST) {
                                  destIPv4 = str
                                  destIPv4Raw = raw
