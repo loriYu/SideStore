@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: SideStore build
 Date: Sun, 13 Dec 2026 13:20:00 +0800
-Subject: [PATCH 3/3] vpn: retain discovered utun and report endpoint discovery diagnostics
+Subject: [PATCH 3/3] vpn: retain discovered utun and expose endpoint discovery diagnostics
 
 Do not drop a discovered LocalDevVPN utun just because no peer answered on
 the service port yet; keep the interface in the report so its real host,
@@ -15,12 +15,14 @@ No change to pairing, Anisette, backend selection or the heartbeat protocol.
 
 ---
 diff --git a/Common/NetworkUtils.swift b/Common/NetworkUtils.swift
-index 8837dc6..29cdf8b 100644
+index 8837dc6..0bce179 100644
 --- a/Common/NetworkUtils.swift
 +++ b/Common/NetworkUtils.swift
-@@ -92,17 +92,30 @@ public enum NetworkUtils {
+@@ -90,19 +90,31 @@ public enum NetworkUtils {
+         let elapsedMs = Int((CFAbsoluteTimeGetCurrent() - startTime) * 1000)
+ 
          let hasOutput = (pfd.revents & Int16(POLLOUT)) != 0
-         let hasError = (pfd.revents & (Int16(POLLERR) | Int16(POLLHUP) | Int16(POLLNVAL))) != 0
+-        let hasError = (pfd.revents & (Int16(POLLERR) | Int16(POLLHUP) | Int16(POLLNVAL))) != 0
  
 -        if result > 0 && hasOutput && !hasError {
 +        if result > 0 && hasOutput {
