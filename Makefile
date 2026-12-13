@@ -264,7 +264,18 @@ fakesign-sidebackup:
 	popd  > /dev/null
 	@rm -rf SideStore.xcarchive/Products/Applications/SideStore.app/Payload
 
-fakesign: fakesign-apps fakesign-sidebackup				
+fakesign-frameworks:
+	@echo ''
+	@echo "fake-signing the embedded connect interposer framework (0009)"
+	@fw="SideStore.xcarchive/Products/Applications/SideStore.app/Frameworks/IdeviceConnectBindingDynamic.framework"; \
+	if [ -d "$$fw" ]; then \
+		ldid -S "$$fw/IdeviceConnectBindingDynamic"; \
+		echo "signed $$fw"; \
+	else \
+		echo "IdeviceConnectBindingDynamic.framework not present, nothing to sign"; \
+	fi
+
+fakesign: fakesign-apps fakesign-sidebackup fakesign-frameworks				
 
 
 ipa:
