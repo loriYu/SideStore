@@ -1,0 +1,72 @@
+From 45781abf7bc0dfc44ffb2bbcc4d0647177128817 Mon Sep 17 00:00:00 2001
+From: SideStore build <build@local>
+Date: Sun, 13 Dec 2026 21:31:10 +0800
+Subject: [PATCH 9/9] build: ship the connect interposer as a dynamic library
+
+0008 proved the __interpose table in the main executable is never applied
+by dyld on iOS 16.7.16 (enter=0 while testTCP ran). This moves the same C
+code, unchanged, into a dynamic library so dyld treats it as an injected
+image, which is the documented path for __interpose.
+
+The product had to be renamed: SwiftPM refuses a product that carries the
+same name as its target when that target is also linked statically
+elsewhere ("cannot be built dynamically because there is a package product
+with the same name"). The target keeps its name, so the Swift module is
+still IdeviceConnectBinding and the import is unchanged; IdeviceGateway no
+longer depends on it at target level, which would force a static copy.
+
+No connection logic, probe logic, counters or diagnostics are touched.
+---
+ DeviceGateway/Package.swift | 10 +++++++---
+ Package.swift               |  2 +-
+ 2 files changed, 8 insertions(+), 4 deletions(-)
+
+diff --git a/DeviceGateway/Package.swift b/DeviceGateway/Package.swift
+index 809b35c..5d6739e 100644
+--- a/DeviceGateway/Package.swift
++++ b/DeviceGateway/Package.swift
+@@ -32,7 +32,8 @@ let package = Package(
+             targets: ["LibimobiledeviceGateway"]
+         ),
+         .library(
+-            name: "IdeviceConnectBinding",
++            name: "IdeviceConnectBindingDynamic",
++            type: .dynamic,
+             targets: ["IdeviceConnectBinding"]
+         )
+     ],
+@@ -89,13 +90,16 @@ let package = Package(
+         ),
+ 
+         // Dynamic Idevice Target
++        // Note: the connect interposer is intentionally NOT a target dependency
++        // here. It is reached through the dynamic product from the Minimuxer
++        // target instead; a target-level dependency would force a static copy
++        // into this library and defeat the whole point of 0009.
+         .target(
+             name: "IdeviceGateway",
+             dependencies: [
+                 "DeviceGatewayAPI",
+                 .product(name: "MinimuxerCommon", package: "Common"),
+-                "IDevice",
+-                "IdeviceConnectBinding"
++                "IDevice"
+             ],
+             path: "idevice"
+         ),
+diff --git a/Package.swift b/Package.swift
+index 8fce187..62f3868 100644
+--- a/Package.swift
++++ b/Package.swift
+@@ -41,7 +41,7 @@ let package = Package(
+                 .product(name: "DeviceGatewayAPI", package: "DeviceGateway"),
+                 .product(name: "IdeviceGateway", package: "DeviceGateway"),
+                 .product(name: "LibimobiledeviceGateway", package: "DeviceGateway"),
+-                .product(name: "IdeviceConnectBinding", package: "DeviceGateway"),
++                .product(name: "IdeviceConnectBindingDynamic", package: "DeviceGateway"),
+                 "EMProxy",
+                 .product(name: "ZIPFoundation", package: "ZIPFoundation")
+             ],
+-- 
+2.34.1
+
