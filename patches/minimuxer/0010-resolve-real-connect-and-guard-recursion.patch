@@ -1,0 +1,517 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: SideStore build <build@local>
+Date: Mon, 14 Dec 2026 00:22:00 +0800
+Subject: [PATCH 10/10] vpn: resolve the real connect out of band, guard every
+ entry point against re-entry, verify the owning image
+
+0009 proved that dyld does apply __DATA,__interpose when it is shipped in an
+embedded dynamic library on iOS 16.7.16, but the device crashed on the first
+real connect() with ~300 consecutive cgb_connect frames and an arm64 stack
+probe SIGILL. dlsym(RTLD_NEXT, "connect") had resolved to the interposed
+address, so cgb_real_connect == cgb_connect and forwarding was a self call.
+
+This changes only how the real function is found and how a bad resolution or a
+re-entry is survived:
+
+  * resolve through an explicit dlopen("/usr/lib/system/libsystem_kernel.dylib")
+    handle instead of RTLD_NEXT;
+  * verify the result at runtime: dladdr() must succeed and name an image, the
+    image must be libsystem_kernel.dylib, the candidate must not equal
+    cgb_connect, and it must not live in this library's own image. Any failure
+    disables the bind feature and makes every connect fail closed with ENOSYS
+    rather than recursing. The image check applies equally to the dlopen handle
+    and to the RTLD_NEXT fallback;
+  * replace the single-purpose forward flag with one per-thread guard shared by
+    all three entry points (cgb_connect, cgb_interposer_ready, cgb_dump_state).
+    pthread_once is only ever called by the frame that owns the thread, so a
+    connect() issued from inside dlopen/dlsym can no longer re-enter an
+    initialisation that this thread has not finished;
+  * restore errno to ENOSYS after the refusal diagnostics, so logging cannot
+    change what the caller observes;
+  * log target address, ifindex, bind outcome, real return value and errno for
+    every device connection.
+
+The IP_BOUND_IF scoping, the packed atomic target, errno save/restore on the
+forward path and all 0008 counters and state dump are unchanged. The 0006
+bound/unbound double probe in Swift is untouched.
+---
+diff --git a/DeviceGateway/connectbinding/ConnectBinding.c b/DeviceGateway/connectbinding/ConnectBinding.c
+index 3a2384a..1d1ceb2 100644
+--- a/DeviceGateway/connectbinding/ConnectBinding.c
++++ b/DeviceGateway/connectbinding/ConnectBinding.c
+@@ -25,6 +25,16 @@
+ // calls whose sockaddr_in address equals the armed peer. Everything else - and
+ // the whole process once disarmed - passes through untouched. If scoping fails
+ // the call still proceeds unbound, so the worst case is the previous behaviour.
++//
++// 0010 note: 0009 shipped this same code inside a dynamic library, which is the
++// first configuration in which dyld actually applied the __interpose table on
++// iOS 16.7.16. The device then crashed on the first real connect: the crash log
++// showed ~300 consecutive `cgb_connect` frames terminating in an arm64 stack
++// probe SIGILL, i.e. the function had been tail-calling itself. dlsym(RTLD_NEXT,
++// "connect") returned the interposed address instead of libsystem_kernel's
++// implementation, so `cgb_real_connect == cgb_connect` and "forwarding" was a
++// self call. 0010 resolves the real function through a specific dylib handle,
++// verifies the result at runtime, and adds a recursion guard that fails closed.
+ 
+ #include "ConnectBinding.h"
+ 
+@@ -35,6 +45,7 @@
+ #include <pthread.h>
+ #include <stdatomic.h>
+ #include <stdio.h>
++#include <string.h>
+ #include <sys/socket.h>
+ #include <sys/types.h>
+ 
+@@ -54,6 +65,19 @@ static int (*cgb_real_connect)(int, const struct sockaddr *, socklen_t) = NULL;
+ static pthread_once_t cgb_resolve_once = PTHREAD_ONCE_INIT;
+ static _Atomic int32_t cgb_resolve_failed = 0;
+ 
++// 0010: set to 1 when the resolved address is this file's own cgb_connect. The
++// bind feature is then disabled outright rather than risk forwarding into
++// ourselves again.
++static _Atomic int32_t cgb_self_resolve = 0;
++
++// Handle of the dylib the real connect() was looked up in, kept only so the
++// state dump can report which lookup path produced the address.
++static void *cgb_kernel_handle = NULL;
++
++// Declared up front: cgb_resolve() compares against it, cgb_dump_state()
++// reports it, and cgb_connect() forwards to the resolved function.
++static int cgb_connect(int fd, const struct sockaddr *addr, socklen_t len);
++
+ // Target is published as one 64-bit value: high 32 bits = IPv4 address in
+ // network byte order, low 32 bits = interface index. A single atomic load is
+ // therefore guaranteed to observe a matching (address, ifindex) pair; separate
+@@ -74,12 +98,148 @@ static _Atomic int32_t cgb_enter = 0;
+ static _Atomic int32_t cgb_miss = 0;
+ static _Atomic int32_t cgb_miss_budget = CGB_MISS_TRACE_BUDGET;
+ 
++// 0010 recursion guard.
++//
++// One per-thread state shared by every entry point that can touch
++// pthread_once: cgb_connect(), cgb_interposer_ready() and cgb_dump_state().
++// Each of them calls cgb_tls_enter() before pthread_once and cgb_tls_leave()
++// on the way out, so "is this thread already inside the interposer" has a
++// single answer instead of one flag per function.
++//
++// Why a per-thread depth separates a real self call from legitimate traffic:
++//   * two concurrent connect() calls run on different threads and each starts
++//     at depth 0, so neither is treated as recursion;
++//   * two sequential connect() calls on the same thread also start at depth 0,
++//     because the depth is reset before the function returns;
++//   * a normal cgb_interposer_ready() call also starts at depth 0. It is only
++//     a re-entry if this thread is *already* resolving or forwarding, i.e. if
++//     dlopen/dlsym inside cgb_resolve() issued a connect(), or if the address
++//     we were told is the real connect came straight back here.
++//
++// cgb_tls_phase records what the owning frame is doing, so the two sources are
++// counted separately:
++//   CGB_PHASE_RESOLVE  - inside pthread_once's init routine (or waiting for it)
++//   CGB_PHASE_FORWARD  - control has been handed to the resolved connect
++//
++// pthread_once must never be entered twice on the same thread: the inner call
++// would wait on an initialisation that this very thread has not finished. That
++// is the reason the guard sits in front of pthread_once in every entry point,
++// not just in front of the forward call.
++enum {
++    CGB_PHASE_IDLE = 0,
++    CGB_PHASE_RESOLVE = 1,
++    CGB_PHASE_FORWARD = 2
++};
++
++static _Thread_local int cgb_tls_depth = 0;
++static _Thread_local int cgb_tls_phase = CGB_PHASE_IDLE;
++static _Atomic int32_t cgb_reentry_init = 0;
++static _Atomic int32_t cgb_reentry_forward = 0;
++static _Atomic int32_t cgb_reentry_ready = 0;
++
++// Returns 1 when this thread takes ownership of the cgb path, 0 when the
++// thread is already inside it. On 1 the caller must call cgb_tls_leave().
++static int cgb_tls_enter(int phase) {
++    if (cgb_tls_depth > 0) {
++        return 0;
++    }
++    cgb_tls_depth = 1;
++    cgb_tls_phase = phase;
++    return 1;
++}
++
++static void cgb_tls_leave(void) {
++    cgb_tls_phase = CGB_PHASE_IDLE;
++    cgb_tls_depth = 0;
++}
++
+ static void cgb_resolve(void) {
+-    cgb_real_connect = (int (*)(int, const struct sockaddr *, socklen_t))
+-        dlsym(RTLD_NEXT, "connect");
+-    if (cgb_real_connect == NULL) {
++    const void *self = (const void *)(uintptr_t)&cgb_connect;
++    const char *path = "/usr/lib/system/libsystem_kernel.dylib";
++
++    // Look the symbol up through an explicit handle instead of RTLD_NEXT: the
++    // 0009 device run proved that RTLD_NEXT resolves to the interposed address
++    // once dyld has applied this library's __DATA,__interpose table.
++    void *handle = dlopen(path, RTLD_NOW | RTLD_LOCAL);
++    cgb_kernel_handle = handle;
++
++    const void *candidate = NULL;
++    const char *source = "none";
++
++    if (handle != NULL) {
++        candidate = dlsym(handle, "connect");
++        source = "dlsym(libsystem_kernel handle)";
++    }
++    if (candidate == NULL) {
++        candidate = dlsym(RTLD_NEXT, "connect");
++        source = "dlsym(RTLD_NEXT)";
++    }
++
++    // Owner validation is mandatory, not best-effort: a non-NULL candidate
++    // whose image cannot be identified is not usable. dladdr() must succeed
++    // and report a file name, otherwise the address is rejected below.
++    Dl_info info;
++    memset(&info, 0, sizeof info);
++    const char *owner = "unresolved";
++    int owner_valid = 0;
++    if (candidate != NULL) {
++        if (dladdr(candidate, &info) != 0 && info.dli_fname != NULL) {
++            owner = info.dli_fname;
++            owner_valid = 1;
++        }
++    }
++
++    int equal_self = (candidate != NULL && candidate == self) ? 1 : 0;
++    int owner_is_self = (owner_valid && strstr(owner, "IdeviceConnectBinding") != NULL) ? 1 : 0;
++
++    // Positive image check. connect() must come from the kernel's own libsystem
++    // implementation, whichever lookup produced the candidate: the dlopen
++    // handle, or the RTLD_NEXT fallback. Anything else - the main executable,
++    // another framework, an unidentified mapping - is not the system function
++    // and is rejected below.
++    int owner_is_expected = 0;
++    if (owner_valid) {
++        const char *base = strrchr(owner, '/');
++        base = base != NULL ? base + 1 : owner;
++        owner_is_expected = (strcmp(base, "libsystem_kernel.dylib") == 0) ? 1 : 0;
++    }
++
++    fprintf(stderr,
++            "[minimuxer] [bind] resolve: dlopen(%s) %s handle=%p\n"
++            "  • lookup path: %s\n"
++            "  • candidate real connect: %p\n"
++            "  • cgb_connect (self): %p\n"
++            "  • candidate == self: %d\n"
++            "  • candidate image: %s (owner valid: %d, expected system image: %d, self image: %d)\n",
++            path, handle != NULL ? "ok" : "FAILED", handle,
++            source, candidate, self, equal_self, owner, owner_valid,
++            owner_is_expected, owner_is_self);
++
++    if (candidate == NULL || !owner_valid || !owner_is_expected ||
++        equal_self || owner_is_self) {
++        // Fail closed. Forwarding to an address that is this function would
++        // recurse until the stack is gone, which is precisely the 0009 crash;
++        // an address we cannot attribute to an image, or that does not belong
++        // to libsystem_kernel, is not the system connect and is not trusted.
++        cgb_real_connect = NULL;
+         atomic_store(&cgb_resolve_failed, 1);
++        if (equal_self || owner_is_self) {
++            atomic_store(&cgb_self_resolve, 1);
++        }
++        fprintf(stderr,
++                "[minimuxer] [bind] resolve: FAILED (%s) — bind feature disabled, every connect will fail with ENOSYS instead of recursing\n",
++                candidate == NULL ? "dlsym returned NULL"
++                                  : (!owner_valid ? "candidate image could not be identified"
++                                                  : (!owner_is_expected ? "candidate image is not libsystem_kernel"
++                                                                        : (equal_self ? "resolved address == cgb_connect"
++                                                                                      : "resolved address lives in this image"))));
++        return;
+     }
++
++    cgb_real_connect = (int (*)(int, const struct sockaddr *, socklen_t))candidate;
++    atomic_store(&cgb_resolve_failed, 0);
++    atomic_store(&cgb_self_resolve, 0);
++    fprintf(stderr, "[minimuxer] [bind] resolve: OK — real connect accepted\n");
+ }
+ 
+ static inline uint64_t cgb_pack(uint32_t ip, int32_t ifindex) {
+@@ -103,7 +263,29 @@ void cgb_clear_target(void) {
+ int32_t cgb_interposer_ready(void) {
+     // Resolve on demand so the Swift side can report a truthful value at arm
+     // time instead of always 0 until the first intercepted connect().
++    //
++    // This entry point shares the same per-thread guard as cgb_connect(): if
++    // the initialisation it triggers issues a connect() on this thread, that
++    // connect sees depth > 0 and fails instead of re-entering pthread_once.
++    if (!cgb_tls_enter(CGB_PHASE_RESOLVE)) {
++        int in_forward = (cgb_tls_phase == CGB_PHASE_FORWARD);
++        int32_t hits = atomic_fetch_add_explicit(
++                           in_forward ? &cgb_reentry_forward : &cgb_reentry_ready,
++                           1, memory_order_relaxed) + 1;
++        if (hits == 1) {
++            fprintf(stderr,
++                    "[minimuxer] [bind] re-entered cgb_interposer_ready on the same thread (phase=%s, depth=%d) — returning 0 without touching pthread_once\n",
++                    in_forward ? "forward" : "resolve", cgb_tls_depth);
++        }
++        return 0;
++    }
++
+     pthread_once(&cgb_resolve_once, cgb_resolve);
++    cgb_tls_leave();
++
++    if (atomic_load(&cgb_self_resolve)) {
++        return 0;
++    }
+     return cgb_real_connect != NULL ? 1 : 0;
+ }
+ 
+@@ -123,9 +305,6 @@ int32_t cgb_miss_count(void) {
+     return atomic_load(&cgb_miss);
+ }
+ 
+-// Declared up front: cgb_dump_state() reports &cgb_connect.
+-static int cgb_connect(int fd, const struct sockaddr *addr, socklen_t len);
+-
+ // IPv4 addresses are carried in network byte order, so the low byte is the
+ // first dotted octet on every host endianness.
+ static void cgb_format_ipv4(uint32_t ip, char *buf, size_t cap) {
+@@ -134,12 +313,13 @@ static void cgb_format_ipv4(uint32_t ip, char *buf, size_t cap) {
+              (unsigned)((ip >> 16) & 0xff), (unsigned)((ip >> 24) & 0xff));
+ }
+ 
+-// Logs a connect() that was allowed through untouched. The budget is consumed
+-// only here, so a noisy process cannot flood the log, and once it is exhausted
+-// cgb_miss still keeps counting.
++// Logs a connect() that was allowed through untouched, including what the real
++// function returned. The budget is consumed only here, so a noisy process
++// cannot flood the log, and once it is exhausted cgb_miss still keeps counting.
+ static void cgb_trace_passthrough(const char *reason, int fd,
+                                   const struct sockaddr *addr, socklen_t len,
+-                                  uint32_t want_ip, int32_t ifindex) {
++                                  uint32_t want_ip, int32_t ifindex,
++                                  int rc, int rc_errno) {
+     atomic_fetch_add_explicit(&cgb_miss, 1, memory_order_relaxed);
+ 
+     int32_t budget = atomic_fetch_sub(&cgb_miss_budget, 1);
+@@ -157,21 +337,31 @@ static void cgb_trace_passthrough(const char *reason, int fd,
+         char dst[24];
+         cgb_format_ipv4(sin->sin_addr.s_addr, dst, sizeof dst);
+         fprintf(stderr,
+-                "[minimuxer] [bind] passthrough #%d reason=%s fd=%d family=%d len=%u target=%s:%u want=%s ifindex=%d\n",
++                "[minimuxer] [bind] passthrough #%d reason=%s fd=%d family=%d len=%u target=%s:%u want=%s ifindex=%d rc=%d errno=%d\n",
+                 (int)(CGB_MISS_TRACE_BUDGET - budget), reason, fd, family,
+                 (unsigned)len, dst, (unsigned)ntohs(sin->sin_port),
+-                want, ifindex);
++                want, ifindex, rc, rc_errno);
+         return;
+     }
+ 
+     fprintf(stderr,
+-            "[minimuxer] [bind] passthrough #%d reason=%s fd=%d family=%d len=%u target=n/a want=%s ifindex=%d\n",
++            "[minimuxer] [bind] passthrough #%d reason=%s fd=%d family=%d len=%u target=n/a want=%s ifindex=%d rc=%d errno=%d\n",
+             (int)(CGB_MISS_TRACE_BUDGET - budget), reason, fd, family,
+-            (unsigned)len, want, ifindex);
++            (unsigned)len, want, ifindex, rc, rc_errno);
+ }
+ 
+ void cgb_dump_state(void) {
++    // Same guard as the other two entry points: dumping state must never be the
++    // frame that re-enters an initialisation this thread has not finished.
++    if (!cgb_tls_enter(CGB_PHASE_RESOLVE)) {
++        fprintf(stderr,
++                "[minimuxer] [bind] state dump skipped: this thread is already inside the interposer (phase=%d, depth=%d)\n",
++                cgb_tls_phase, cgb_tls_depth);
++        return;
++    }
++
+     pthread_once(&cgb_resolve_once, cgb_resolve);
++    cgb_tls_leave();
+ 
+     // `&connect` here is exactly the value stored as the interpose table's
+     // replacee, so comparing against it tells us whether RTLD_DEFAULT sees the
+@@ -203,15 +393,24 @@ void cgb_dump_state(void) {
+             "  • dlsym(RTLD_DEFAULT, connect): %p\n"
+             "  • dlsym(RTLD_NEXT, connect): %p\n"
+             "  • resolved real connect: %p\n"
++            "  • resolve dylib handle: %p\n"
++            "  • self-resolve detected: %d\n"
+             "  • RTLD_DEFAULT == &cgb_connect: %d (observation only)\n"
+             "  • RTLD_DEFAULT == &connect: %d (observation only)\n"
+-            "  • armed target: %s ifindex=%d enter=%d miss=%d bound=%d fail=%d\n",
++            "  • armed target: %s ifindex=%d enter=%d miss=%d bound=%d fail=%d\n"
++            "  • recursion guard: init=%d forward=%d ready=%d (depth=%d phase=%d)\n",
+             self, replacee, def, nxt, resolved,
++            cgb_kernel_handle,
++            (int)atomic_load(&cgb_self_resolve),
+             def == self ? 1 : 0,
+             def == replacee ? 1 : 0,
+             want, ifindex,
+             (int)atomic_load(&cgb_enter), (int)atomic_load(&cgb_miss),
+-            (int)atomic_load(&cgb_bind_ok), (int)atomic_load(&cgb_bind_fail));
++            (int)atomic_load(&cgb_bind_ok), (int)atomic_load(&cgb_bind_fail),
++            (int)atomic_load(&cgb_reentry_init),
++            (int)atomic_load(&cgb_reentry_forward),
++            (int)atomic_load(&cgb_reentry_ready),
++            cgb_tls_depth, cgb_tls_phase);
+ }
+ 
+ static int cgb_connect(int fd, const struct sockaddr *addr, socklen_t len) {
+@@ -219,15 +418,50 @@ static int cgb_connect(int fd, const struct sockaddr *addr, socklen_t len) {
+     // that dyld routed a connect() call here at all.
+     atomic_fetch_add_explicit(&cgb_enter, 1, memory_order_relaxed);
+ 
++    // Recursion guard, before pthread_once and before anything that could call
++    // out. The same per-thread state is used by cgb_interposer_ready(); a
++    // non-zero depth means this thread never left the cgb path, which can only
++    // be a self-forward or a connect() issued from the resolution path.
++    if (!cgb_tls_enter(CGB_PHASE_RESOLVE)) {
++        int in_forward = (cgb_tls_phase == CGB_PHASE_FORWARD);
++        int32_t hits = atomic_fetch_add_explicit(
++                           in_forward ? &cgb_reentry_forward : &cgb_reentry_init,
++                           1, memory_order_relaxed) + 1;
++        if (hits == 1) {
++            fprintf(stderr,
++                    "[minimuxer] [bind] recursion guard tripped (%s): re-entered cgb_connect on the same thread while depth=%d, real=%p self=%p — failing this call instead of recursing\n",
++                    in_forward ? "forward phase" : "resolve phase",
++                    cgb_tls_depth,
++                    (void *)(uintptr_t)cgb_real_connect,
++                    (void *)(uintptr_t)&cgb_connect);
++        }
++        // ENOSYS in the resolve phase: no working real function exists yet.
++        // EIO in the forward phase: the address we were told is real came back
++        // here, so this one connection cannot be completed.
++        errno = in_forward ? EIO : ENOSYS;
++        return -1;
++    }
++
++    int rc = -1;
++    int rc_errno = 0;
++
+     pthread_once(&cgb_resolve_once, cgb_resolve);
+ 
+     if (cgb_real_connect == NULL) {
+-        // Never fabricate success: fail the call and leave a trace.
+-        if (atomic_load(&cgb_resolve_failed)) {
+-            fprintf(stderr, "[minimuxer] [bind] dlsym(RTLD_NEXT, connect) failed\n");
++        // Never fabricate success, and never retry the address that was
++        // rejected. A self-resolve is reported explicitly, not swallowed.
++        if (atomic_load(&cgb_self_resolve)) {
++            fprintf(stderr,
++                    "[minimuxer] [bind] connect refused: resolved real connect == cgb_connect, bind feature disabled\n");
++        } else if (atomic_load(&cgb_resolve_failed)) {
++            fprintf(stderr,
++                    "[minimuxer] [bind] connect refused: real connect could not be resolved (see resolve log)\n");
++        } else {
++            fprintf(stderr, "[minimuxer] [bind] connect refused: real connect is NULL\n");
+         }
+         errno = ENOSYS;
+-        return -1;
++        rc = -1;
++        goto done;
+     }
+ 
+     // One acquire load: address and ifindex always belong to the same update.
+@@ -236,6 +470,11 @@ static int cgb_connect(int fd, const struct sockaddr *addr, socklen_t len) {
+     uint32_t want_ip = (uint32_t)(target >> 32);
+ 
+     const char *miss_reason = NULL;
++    int matched = 0;
++    int scoped = 0;
++    int scope_errno = 0;
++    unsigned dst_port = 0;
++    uint32_t dst_ip = 0;
+ 
+     if (ifindex <= 0 || want_ip == 0) {
+         miss_reason = "disarmed";
+@@ -247,38 +486,73 @@ static int cgb_connect(int fd, const struct sockaddr *addr, socklen_t len) {
+         miss_reason = "short-sockaddr";
+     } else {
+         const struct sockaddr_in *sin = (const struct sockaddr_in *)addr;
++        dst_ip = sin->sin_addr.s_addr;
++        dst_port = (unsigned)ntohs(sin->sin_port);
+         if (sin->sin_addr.s_addr == want_ip) {
+             // Scope every port on this peer: lockdownd (62078), remote pairing
+             // (49152) and any service port the framework opens all belong on
+             // the tunnel, and no other component in the process uses this
+             // address.
++            matched = 1;
+             int value = ifindex;
+-            int rc = setsockopt(fd, IPPROTO_IP, IP_BOUND_IF, &value, (socklen_t)sizeof(value));
+-            if (rc == 0) {
++            int src = setsockopt(fd, IPPROTO_IP, IP_BOUND_IF, &value, (socklen_t)sizeof(value));
++            if (src == 0) {
++                scoped = 1;
+                 atomic_fetch_add(&cgb_bind_ok, 1);
+-                fprintf(stderr,
+-                        "[minimuxer] [bind] connect(%u.%u.%u.%u:%u) scoped to ifindex=%d\n",
+-                        (want_ip) & 0xff, (want_ip >> 8) & 0xff,
+-                        (want_ip >> 16) & 0xff, (want_ip >> 24) & 0xff,
+-                        ntohs(sin->sin_port), ifindex);
+             } else {
+-                int saved = errno;
++                scope_errno = errno;
+                 atomic_fetch_add(&cgb_bind_fail, 1);
+-                fprintf(stderr,
+-                        "[minimuxer] [bind] connect scoping failed ifindex=%d errno=%d — proceeding unbound\n",
+-                        ifindex, saved);
+-                errno = saved;
+             }
+         } else {
+             miss_reason = "addr-mismatch";
+         }
+     }
+ 
+-    if (miss_reason != NULL) {
+-        cgb_trace_passthrough(miss_reason, fd, addr, len, want_ip, ifindex);
++    // Forward exactly once, with the recursion markers set so a call that comes
++    // Mark the phase that owns this frame before handing control over, so a
++    // call that comes back into cgb_connect is attributed to the forward phase
++    // and not to the resolution path.
++    cgb_tls_phase = CGB_PHASE_FORWARD;
++    rc = cgb_real_connect(fd, addr, len);
++    rc_errno = errno;
++    cgb_tls_phase = CGB_PHASE_RESOLVE;
++
++    if (matched) {
++        // One line per device connection: target, ifindex, bind result and the
++        // real return value. This is what the acceptance run has to be able to
++        // read back without guessing.
++        if (scoped) {
++            char dst[24];
++            cgb_format_ipv4(dst_ip, dst, sizeof dst);
++            fprintf(stderr,
++                    "[minimuxer] [bind] connect #%d %s:%u ifindex=%d bind=ok(setsockopt rc=0) real rc=%d errno=%d\n",
++                    (int)atomic_load(&cgb_enter), dst, dst_port, ifindex,
++                    rc, rc_errno);
++        } else {
++            char dst[24];
++            cgb_format_ipv4(dst_ip, dst, sizeof dst);
++            fprintf(stderr,
++                    "[minimuxer] [bind] connect #%d %s:%u ifindex=%d bind=FAILED errno=%d — proceeding unbound, real rc=%d errno=%d\n",
++                    (int)atomic_load(&cgb_enter), dst, dst_port, ifindex,
++                    scope_errno, rc, rc_errno);
++        }
++    } else if (miss_reason != NULL) {
++        cgb_trace_passthrough(miss_reason, fd, addr, len, want_ip, ifindex,
++                              rc, rc_errno);
+     }
+ 
+-    return cgb_real_connect(fd, addr, len);
++    // Preserve the real call's errno; the diagnostics above must not change
++    // what the caller observes.
++    errno = rc_errno;
++
++done:
++    cgb_tls_leave();
++    // Refusal path: every fprintf above may have changed errno. The caller
++    // must still observe ENOSYS, so it is restored last, right before return.
++    if (cgb_real_connect == NULL) {
++        errno = ENOSYS;
++    }
++    return rc;
+ }
+ 
+ // dyld interposition: replaces the imported connect symbol for the whole image.
+-- 
+2.34.1
