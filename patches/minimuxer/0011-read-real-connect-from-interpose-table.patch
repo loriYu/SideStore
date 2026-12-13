@@ -1,0 +1,343 @@
+From f7e6d5fb59f769450d4e36220da4d9f512261591 Mon Sep 17 00:00:00 2001
+From: SideStore build <build@local>
+Date: Mon, 14 Dec 2026 00:23:16 +0800
+Subject: vpn: read the real connect out of the interpose table, keeping all
+ three sources independent
+
+0010 resolved connect() through an explicit libsystem_kernel handle and verified
+the result at runtime. On the device both paths came back with the same address:
+dlsym(handle, "connect") returned cgb_connect itself, dladdr() named this
+framework, and the bind feature failed closed exactly as designed - no crash, but
+every BSD connect() in the process returned ENOSYS.
+
+The interpose table is the one place dyld has to read rather than write: it
+consumes the replacee slot to learn which symbol to replace. This adds that slot
+as a third candidate source, read straight out of __DATA with a volatile load so
+the compiler cannot fold it back into `&connect`, which is itself a bind site and
+would just hand back the replacement again.
+
+All three sources - the libsystem handle, the table replacee, and RTLD_NEXT - are
+now queried unconditionally and recorded separately, with their own address,
+image, owner_valid / expected_system_image / self_image / equal_self flags and
+verdict. RTLD_NEXT is no longer skipped when the handle lookup succeeds, because
+a silent disagreement between the three is exactly what this step has to expose.
+
+The table also gets an integrity gate of its own: the replacement slot must still
+equal cgb_connect. If it does not, the entry no longer describes the
+interposition that was installed, its replacee is rejected outright, and the
+mismatch is logged. The replacee still has to pass all four per-address checks -
+non-NULL, dladdr() succeeds with a file name, image basename is exactly
+libsystem_kernel.dylib, address differs from cgb_connect and does not live in this
+framework - so the gate is additional and never a relaxation. Selection happens
+only among candidates that passed everything, in the order handle, table,
+RTLD_NEXT, and if none passes the feature stays disabled.
+
+Nothing else changes: TLS guard, pthread_once, errno handling, IP_BOUND_IF, the
+atomic target and the Swift dual probe are untouched.
+
+This is a verification step, not a claimed fix. If dyld rewrites the table slot
+too, source B will read back as cgb_connect, the log will say so, and the resolve
+will keep failing closed.
+---
+ DeviceGateway/connectbinding/ConnectBinding.c | 243 +++++++++++++-----
+ 1 file changed, 174 insertions(+), 69 deletions(-)
+
+diff --git a/DeviceGateway/connectbinding/ConnectBinding.c b/DeviceGateway/connectbinding/ConnectBinding.c
+index 1d1ceb2..16c3222 100644
+--- a/DeviceGateway/connectbinding/ConnectBinding.c
++++ b/DeviceGateway/connectbinding/ConnectBinding.c
+@@ -78,6 +78,34 @@ static void *cgb_kernel_handle = NULL;
+ // reports it, and cgb_connect() forwards to the resolved function.
+ static int cgb_connect(int fd, const struct sockaddr *addr, socklen_t len);
+ 
++// The interpose table itself, declared before cgb_resolve() so the table can be
++// read back at runtime.
++//
++// 0011 reads this table instead of trusting a symbol lookup. dyld consumes the
++// replacee slot to learn which symbol to replace, but it does not rewrite the
++// slot: the slot is the source of truth, while the bind sites it patches are the
++// destination. Both dlsym paths observed on the 0010 device run returned the
++// replacement, so the table is the remaining place where the original address
++// can still be found.
++//
++// The load below is volatile on purpose. The initialiser is a compile-time
++// constant pair, and without the qualifier the compiler may fold the load back
++// into `&connect` - which is itself a bind site, and therefore also patched to
++// the replacement.
++struct cgb_interpose_entry {
++    const void *replacement;
++    const void *replacee;
++};
++
++#define CGB_DYLD_INTERPOSE(replacement, replacee)                               \
++    __attribute__((used)) static struct cgb_interpose_entry                      \
++    _cgb_interpose_##replacee __attribute__((section("__DATA,__interpose"))) = { \
++        (const void *)(unsigned long)&replacement,                               \
++        (const void *)(unsigned long)&replacee                                   \
++    };
++
++CGB_DYLD_INTERPOSE(cgb_connect, connect)
++
+ // Target is published as one 64-bit value: high 32 bits = IPv4 address in
+ // network byte order, low 32 bits = interface index. A single atomic load is
+ // therefore guaranteed to observe a matching (address, ifindex) pair; separate
+@@ -153,93 +181,180 @@ static void cgb_tls_leave(void) {
+     cgb_tls_depth = 0;
+ }
+ 
+-static void cgb_resolve(void) {
+-    const void *self = (const void *)(uintptr_t)&cgb_connect;
+-    const char *path = "/usr/lib/system/libsystem_kernel.dylib";
+-
+-    // Look the symbol up through an explicit handle instead of RTLD_NEXT: the
+-    // 0009 device run proved that RTLD_NEXT resolves to the interposed address
+-    // once dyld has applied this library's __DATA,__interpose table.
+-    void *handle = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+-    cgb_kernel_handle = handle;
++// Result of validating one candidate address. `usable` is 1 only when every
++// check passes; otherwise `reason` carries the first failing check, in the same
++// order the 0010 log used so the two versions stay comparable.
++struct cgb_candidate_info {
++    const void *address;
++    const char *owner;
++    int owner_valid;
++    int owner_is_expected;
++    int owner_is_self;
++    int equal_self;
++    int usable;
++    char reason[96];
++};
+ 
+-    const void *candidate = NULL;
+-    const char *source = "none";
++static void cgb_classify_candidate(const void *candidate, const void *self,
++                                   struct cgb_candidate_info *out) {
++    memset(out, 0, sizeof *out);
++    out->address = candidate;
++    out->owner = "unresolved";
+ 
+-    if (handle != NULL) {
+-        candidate = dlsym(handle, "connect");
+-        source = "dlsym(libsystem_kernel handle)";
+-    }
+     if (candidate == NULL) {
+-        candidate = dlsym(RTLD_NEXT, "connect");
+-        source = "dlsym(RTLD_NEXT)";
++        snprintf(out->reason, sizeof out->reason, "candidate is NULL");
++        return;
+     }
+ 
+     // Owner validation is mandatory, not best-effort: a non-NULL candidate
+-    // whose image cannot be identified is not usable. dladdr() must succeed
+-    // and report a file name, otherwise the address is rejected below.
++    // whose image cannot be identified is not usable.
+     Dl_info info;
+     memset(&info, 0, sizeof info);
+-    const char *owner = "unresolved";
+-    int owner_valid = 0;
+-    if (candidate != NULL) {
+-        if (dladdr(candidate, &info) != 0 && info.dli_fname != NULL) {
+-            owner = info.dli_fname;
+-            owner_valid = 1;
+-        }
++    if (dladdr(candidate, &info) != 0 && info.dli_fname != NULL) {
++        out->owner = info.dli_fname;
++        out->owner_valid = 1;
+     }
+ 
+-    int equal_self = (candidate != NULL && candidate == self) ? 1 : 0;
+-    int owner_is_self = (owner_valid && strstr(owner, "IdeviceConnectBinding") != NULL) ? 1 : 0;
++    out->equal_self = (candidate == self) ? 1 : 0;
++    out->owner_is_self =
++        (out->owner_valid && strstr(out->owner, "IdeviceConnectBinding") != NULL) ? 1 : 0;
+ 
+     // Positive image check. connect() must come from the kernel's own libsystem
+-    // implementation, whichever lookup produced the candidate: the dlopen
+-    // handle, or the RTLD_NEXT fallback. Anything else - the main executable,
+-    // another framework, an unidentified mapping - is not the system function
+-    // and is rejected below.
+-    int owner_is_expected = 0;
+-    if (owner_valid) {
+-        const char *base = strrchr(owner, '/');
+-        base = base != NULL ? base + 1 : owner;
+-        owner_is_expected = (strcmp(base, "libsystem_kernel.dylib") == 0) ? 1 : 0;
++    // implementation, whichever source produced the candidate.
++    if (out->owner_valid) {
++        const char *base = strrchr(out->owner, '/');
++        base = base != NULL ? base + 1 : out->owner;
++        out->owner_is_expected = (strcmp(base, "libsystem_kernel.dylib") == 0) ? 1 : 0;
++    }
++
++    if (!out->owner_valid) {
++        snprintf(out->reason, sizeof out->reason, "candidate image could not be identified");
++    } else if (!out->owner_is_expected) {
++        snprintf(out->reason, sizeof out->reason, "candidate image is not libsystem_kernel");
++    } else if (out->equal_self) {
++        snprintf(out->reason, sizeof out->reason, "resolved address == cgb_connect");
++    } else if (out->owner_is_self) {
++        snprintf(out->reason, sizeof out->reason, "resolved address lives in this image");
++    } else {
++        out->usable = 1;
++    }
++}
++
++static void cgb_resolve(void) {
++    const void *self = (const void *)(uintptr_t)&cgb_connect;
++    const char *path = "/usr/lib/system/libsystem_kernel.dylib";
++
++    // The three sources below are queried independently and unconditionally.
++    // Each keeps its own address, image and verdict, so a comparison of the
++    // three is possible even when one of them already produced a usable address.
++    // Short-circuiting RTLD_NEXT on a non-NULL handle lookup would hide exactly
++    // the disagreement 0011 exists to measure.
++
++    // Source A: explicit handle into the kernel's libsystem. The 0009 device run
++    // proved RTLD_NEXT resolves to the interposed address once dyld has applied
++    // this library's __DATA,__interpose table; the 0010 run proved the handle
++    // lookup does not help either.
++    void *handle = dlopen(path, RTLD_NOW | RTLD_LOCAL);
++    cgb_kernel_handle = handle;
++
++    void *handle_candidate = (handle != NULL) ? dlsym(handle, "connect") : NULL;
++    struct cgb_candidate_info from_handle;
++    cgb_classify_candidate(handle_candidate, self, &from_handle);
++
++    // Source B: the interpose table's own replacee slot, read straight out of
++    // __DATA. This is the only source dyld is not asked to vote on, so whether
++    // it still holds libsystem_kernel's connect is exactly what 0011 has to
++    // establish on the device. It is never assumed.
++    const void *table_replacement =
++        *(const void *volatile *)&_cgb_interpose_connect.replacement;
++    const void *table_candidate =
++        *(const void *volatile *)&_cgb_interpose_connect.replacee;
++
++    struct cgb_candidate_info from_table;
++    cgb_classify_candidate(table_candidate, self, &from_table);
++
++    // Table integrity, checked before the replacee is allowed to count. The
++    // replacement slot must still name this very function: if anything has
++    // rewritten it, the entry no longer describes the interposition we
++    // installed, and its replacee is not trustworthy even when that address
++    // happens to satisfy the per-address checks on its own. The replacee still
++    // has to pass all four of those checks separately; this is an additional
++    // gate, never a substitute for one.
++    int table_intact = (table_replacement == self) ? 1 : 0;
++    if (!table_intact) {
++        from_table.usable = 0;
++        snprintf(from_table.reason, sizeof from_table.reason,
++                 "interpose table replacement slot is not cgb_connect");
++    }
++
++    // Source C: RTLD_NEXT, always evaluated, whatever the first two returned.
++    void *next_candidate = dlsym(RTLD_NEXT, "connect");
++    struct cgb_candidate_info from_next;
++    cgb_classify_candidate(next_candidate, self, &from_next);
++
++    // Selection only among candidates that passed every check. Order is
++    // handle, then table, then RTLD_NEXT; the first usable one wins, and if none
++    // is usable the bind feature stays disabled.
++    const struct cgb_candidate_info *chosen = NULL;
++    const char *chosen_source = "none";
++    if (from_handle.usable) {
++        chosen = &from_handle;
++        chosen_source = "dlsym(libsystem_kernel handle)";
++    } else if (from_table.usable) {
++        chosen = &from_table;
++        chosen_source = "interpose table replacee";
++    } else if (from_next.usable) {
++        chosen = &from_next;
++        chosen_source = "dlsym(RTLD_NEXT)";
+     }
+ 
+     fprintf(stderr,
+             "[minimuxer] [bind] resolve: dlopen(%s) %s handle=%p\n"
+-            "  • lookup path: %s\n"
+-            "  • candidate real connect: %p\n"
+-            "  • cgb_connect (self): %p\n"
+-            "  • candidate == self: %d\n"
+-            "  • candidate image: %s (owner valid: %d, expected system image: %d, self image: %d)\n",
++            "  • source A (dlsym(libsystem_kernel handle)): %p image=%s (owner valid: %d, expected system image: %d, self image: %d, equal self: %d)\n"
++            "  • source B (interpose table replacee): %p image=%s (owner valid: %d, expected system image: %d, self image: %d, equal self: %d)\n"
++            "  • source C (dlsym(RTLD_NEXT)): %p image=%s (owner valid: %d, expected system image: %d, self image: %d, equal self: %d)\n"
++            "  • table replacement slot: %p (== self: %d, intact: %d)\n"
++            "  • cgb_connect (self): %p\n",
+             path, handle != NULL ? "ok" : "FAILED", handle,
+-            source, candidate, self, equal_self, owner, owner_valid,
+-            owner_is_expected, owner_is_self);
++            handle_candidate, from_handle.owner, from_handle.owner_valid,
++            from_handle.owner_is_expected, from_handle.owner_is_self, from_handle.equal_self,
++            table_candidate, from_table.owner, from_table.owner_valid,
++            from_table.owner_is_expected, from_table.owner_is_self, from_table.equal_self,
++            next_candidate, from_next.owner, from_next.owner_valid,
++            from_next.owner_is_expected, from_next.owner_is_self, from_next.equal_self,
++            table_replacement, table_replacement == self ? 1 : 0, table_intact,
++            self);
++
++    if (chosen != NULL) {
++        fprintf(stderr, "  • selected: %s %p\n", chosen_source, chosen->address);
++    } else {
++        fprintf(stderr, "  • selected: none\n");
++    }
+ 
+-    if (candidate == NULL || !owner_valid || !owner_is_expected ||
+-        equal_self || owner_is_self) {
++    if (chosen == NULL) {
+         // Fail closed. Forwarding to an address that is this function would
+         // recurse until the stack is gone, which is precisely the 0009 crash;
+-        // an address we cannot attribute to an image, or that does not belong
+-        // to libsystem_kernel, is not the system connect and is not trusted.
++        // an address we cannot attribute to an image, or that does not belong to
++        // libsystem_kernel, is not the system connect and is not trusted.
+         cgb_real_connect = NULL;
+         atomic_store(&cgb_resolve_failed, 1);
+-        if (equal_self || owner_is_self) {
++        if (from_handle.equal_self || from_handle.owner_is_self ||
++            from_table.equal_self || from_table.owner_is_self ||
++            from_next.equal_self || from_next.owner_is_self) {
+             atomic_store(&cgb_self_resolve, 1);
+         }
+         fprintf(stderr,
+-                "[minimuxer] [bind] resolve: FAILED (%s) — bind feature disabled, every connect will fail with ENOSYS instead of recursing\n",
+-                candidate == NULL ? "dlsym returned NULL"
+-                                  : (!owner_valid ? "candidate image could not be identified"
+-                                                  : (!owner_is_expected ? "candidate image is not libsystem_kernel"
+-                                                                        : (equal_self ? "resolved address == cgb_connect"
+-                                                                                      : "resolved address lives in this image"))));
++                "[minimuxer] [bind] resolve: FAILED (handle: %s; table: %s; RTLD_NEXT: %s) — bind feature disabled, every connect will fail with ENOSYS instead of recursing\n",
++                from_handle.reason, from_table.reason, from_next.reason);
+         return;
+     }
+ 
+-    cgb_real_connect = (int (*)(int, const struct sockaddr *, socklen_t))candidate;
++    cgb_real_connect = (int (*)(int, const struct sockaddr *, socklen_t))chosen->address;
+     atomic_store(&cgb_resolve_failed, 0);
+     atomic_store(&cgb_self_resolve, 0);
+-    fprintf(stderr, "[minimuxer] [bind] resolve: OK — real connect accepted\n");
++    fprintf(stderr,
++            "[minimuxer] [bind] resolve: OK — real connect accepted from %s (%p)\n",
++            chosen_source, chosen->address);
+ }
+ 
+ static inline uint64_t cgb_pack(uint32_t ip, int32_t ifindex) {
+@@ -556,15 +671,5 @@ done:
+ }
+ 
+ // dyld interposition: replaces the imported connect symbol for the whole image.
+-// A static archive is fine here because the connect() reference inside the
+-// prebuilt library is an undefined symbol resolved by dyld at load time.
+-#define CGB_DYLD_INTERPOSE(replacement, replacee)                               \
+-    __attribute__((used)) static struct {                                        \
+-        const void *replacement;                                                 \
+-        const void *replacee;                                                    \
+-    } _cgb_interpose_##replacee __attribute__((section("__DATA,__interpose"))) = { \
+-        (const void *)(unsigned long)&replacement,                               \
+-        (const void *)(unsigned long)&replacee                                   \
+-    };
+-
+-CGB_DYLD_INTERPOSE(cgb_connect, connect)
+\ No newline at end of file
++// The table entry itself is defined next to cgb_connect()'s forward declaration
++// above, because 0011 reads its replacee slot back at runtime.
+-- 
+2.34.1
+
