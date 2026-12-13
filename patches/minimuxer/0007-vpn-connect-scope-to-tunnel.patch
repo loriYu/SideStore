@@ -1,0 +1,443 @@
+From 7088070f41bad2a20c2cff310a1ed9c5ef8d7352 Mon Sep 17 00:00:00 2001
+From: SideStore build <build@local>
+Date: Sun, 13 Dec 2026 20:00:05 +0800
+Subject: [PATCH 7/7] vpn: scope device connections to the tunnel interface
+
+---
+ DeviceGateway/Package.swift                   |  15 +-
+ DeviceGateway/connectbinding/ConnectBinding.c | 167 ++++++++++++++++++
+ .../connectbinding/include/ConnectBinding.h   |  37 ++++
+ Package.swift                                 |   1 +
+ .../Services/DeviceConnectionManager.swift    |  83 ++++++++-
+ 5 files changed, 298 insertions(+), 5 deletions(-)
+ create mode 100644 DeviceGateway/connectbinding/ConnectBinding.c
+ create mode 100644 DeviceGateway/connectbinding/include/ConnectBinding.h
+
+diff --git a/DeviceGateway/Package.swift b/DeviceGateway/Package.swift
+index e71fb03..809b35c 100644
+--- a/DeviceGateway/Package.swift
++++ b/DeviceGateway/Package.swift
+@@ -30,6 +30,10 @@ let package = Package(
+             name: "LibimobiledeviceGateway-Dynamic",
+             type: .dynamic,
+             targets: ["LibimobiledeviceGateway"]
++        ),
++        .library(
++            name: "IdeviceConnectBinding",
++            targets: ["IdeviceConnectBinding"]
+         )
+     ],
+     dependencies: [
+@@ -76,13 +80,22 @@ let package = Package(
+             ]
+         ),
+ 
++        // Connect scoping shim (0007): scopes the real lockdown/heartbeat
++        // socket to the tunnel interface, which the prebuilt idevice
++        // xcframework cannot do from Swift.
++        .target(
++            name: "IdeviceConnectBinding",
++            path: "connectbinding"
++        ),
++
+         // Dynamic Idevice Target
+         .target(
+             name: "IdeviceGateway",
+             dependencies: [
+                 "DeviceGatewayAPI",
+                 .product(name: "MinimuxerCommon", package: "Common"),
+-                "IDevice"
++                "IDevice",
++                "IdeviceConnectBinding"
+             ],
+             path: "idevice"
+         ),
+diff --git a/DeviceGateway/connectbinding/ConnectBinding.c b/DeviceGateway/connectbinding/ConnectBinding.c
+new file mode 100644
+index 0000000..2de52fc
+--- /dev/null
++++ b/DeviceGateway/connectbinding/ConnectBinding.c
+@@ -0,0 +1,167 @@
++// ConnectBinding.c
++//
++// Process-wide connect() interposer used by the 0007 endpoint fix.
++//
++// Why this exists: on iOS 16 the tunnel peer route is installed with
++// RTF_IFSCOPE. Darwin only matches an interface-scoped route for sockets that
++// selected that interface, so an unbound socket falls through to the global
++// route on the physical interface and the SYN is silently dropped. The probe
++// path can scope its own socket, but the real lockdown/heartbeat connection is
++// opened inside the prebuilt idevice static library (Rust: tokio
++// TcpStream::connect -> libc::connect), which never hands out the descriptor.
++// Interposing connect() is the only way to scope that socket without forking
++// and re-releasing the xcframework.
++//
++// Verified against libidevice_ffi.a (v0.1.68-ss-3e55c84, ios-arm64):
++//   * it is a static archive (.a), not a dylib;
++//   * _connect is referenced as an undefined symbol (n_type N_UNDF, n_value 0)
++//     from tokio's connect object, so it is bound by dyld at load time and is
++//     therefore interposable;
++//   * the same holds for _socket and _setsockopt;
++//   * there is no _connectx and no _syscall reference, i.e. the Rust side does
++//     not bypass libc.
++//
++// Blast radius is deliberately narrow: the interposer only touches connect()
++// calls whose sockaddr_in address equals the armed peer. Everything else - and
++// the whole process once disarmed - passes through untouched. If scoping fails
++// the call still proceeds unbound, so the worst case is the previous behaviour.
++
++#include "ConnectBinding.h"
++
++#include <arpa/inet.h>
++#include <dlfcn.h>
++#include <errno.h>
++#include <netinet/in.h>
++#include <pthread.h>
++#include <stdatomic.h>
++#include <stdio.h>
++#include <sys/socket.h>
++#include <sys/types.h>
++
++// IP_BOUND_IF is declared by <netinet/in.h> on Darwin. Pinned numerically as a
++// fallback so the file still builds against SDKs that do not export the macro;
++// the probe path verifies this number against the kernel with a getsockopt
++// read-back, and the diagnostics log it on every scoped connect.
++#ifndef IP_BOUND_IF
++#define IP_BOUND_IF 25
++#endif
++
++// The original connect(), resolved exactly once via pthread_once. A plain
++// `if (ptr == NULL) ptr = dlsym(...)` is a data race: two threads can both
++// enter the branch, and the publication is not atomic with respect to a
++// concurrent reader.
++static int (*cgb_real_connect)(int, const struct sockaddr *, socklen_t) = NULL;
++static pthread_once_t cgb_resolve_once = PTHREAD_ONCE_INIT;
++static _Atomic int32_t cgb_resolve_failed = 0;
++
++// Target is published as one 64-bit value: high 32 bits = IPv4 address in
++// network byte order, low 32 bits = interface index. A single atomic load is
++// therefore guaranteed to observe a matching (address, ifindex) pair; separate
++// atomics could be read torn, e.g. new address paired with a stale index.
++static _Atomic uint64_t cgb_target = 0;
++
++static _Atomic int32_t cgb_bind_ok = 0;
++static _Atomic int32_t cgb_bind_fail = 0;
++
++static void cgb_resolve(void) {
++    cgb_real_connect = (int (*)(int, const struct sockaddr *, socklen_t))
++        dlsym(RTLD_NEXT, "connect");
++    if (cgb_real_connect == NULL) {
++        atomic_store(&cgb_resolve_failed, 1);
++    }
++}
++
++static inline uint64_t cgb_pack(uint32_t ip, int32_t ifindex) {
++    return ((uint64_t)ip << 32) | (uint64_t)(uint32_t)ifindex;
++}
++
++void cgb_set_target(uint32_t ip_network_order, int32_t ifindex) {
++    if (ip_network_order == 0 || ifindex <= 0) {
++        atomic_store_explicit(&cgb_target, 0, memory_order_release);
++        return;
++    }
++    atomic_store_explicit(&cgb_target,
++                          cgb_pack(ip_network_order, ifindex),
++                          memory_order_release);
++}
++
++void cgb_clear_target(void) {
++    atomic_store_explicit(&cgb_target, 0, memory_order_release);
++}
++
++int32_t cgb_interposer_ready(void) {
++    // Resolve on demand so the Swift side can report a truthful value at arm
++    // time instead of always 0 until the first intercepted connect().
++    pthread_once(&cgb_resolve_once, cgb_resolve);
++    return cgb_real_connect != NULL ? 1 : 0;
++}
++
++int32_t cgb_bound_count(void) {
++    return atomic_load(&cgb_bind_ok);
++}
++
++int32_t cgb_bind_failure_count(void) {
++    return atomic_load(&cgb_bind_fail);
++}
++
++static int cgb_connect(int fd, const struct sockaddr *addr, socklen_t len) {
++    pthread_once(&cgb_resolve_once, cgb_resolve);
++
++    if (cgb_real_connect == NULL) {
++        // Never fabricate success: fail the call and leave a trace.
++        if (atomic_load(&cgb_resolve_failed)) {
++            fprintf(stderr, "[minimuxer] [bind] dlsym(RTLD_NEXT, connect) failed\n");
++        }
++        errno = ENOSYS;
++        return -1;
++    }
++
++    // One acquire load: address and ifindex always belong to the same update.
++    uint64_t target = atomic_load_explicit(&cgb_target, memory_order_acquire);
++    int32_t ifindex = (int32_t)(uint32_t)target;
++    uint32_t want_ip = (uint32_t)(target >> 32);
++
++    if (ifindex > 0 && want_ip != 0 && addr != NULL &&
++        addr->sa_family == AF_INET && len >= (socklen_t)sizeof(struct sockaddr_in)) {
++        const struct sockaddr_in *sin = (const struct sockaddr_in *)addr;
++        if (sin->sin_addr.s_addr == want_ip) {
++            // Scope every port on this peer: lockdownd (62078), remote pairing
++            // (49152) and any service port the framework opens all belong on
++            // the tunnel, and no other component in the process uses this
++            // address.
++            int value = ifindex;
++            int rc = setsockopt(fd, IPPROTO_IP, IP_BOUND_IF, &value, (socklen_t)sizeof(value));
++            if (rc == 0) {
++                atomic_fetch_add(&cgb_bind_ok, 1);
++                fprintf(stderr,
++                        "[minimuxer] [bind] connect(%u.%u.%u.%u:%u) scoped to ifindex=%d\n",
++                        (want_ip) & 0xff, (want_ip >> 8) & 0xff,
++                        (want_ip >> 16) & 0xff, (want_ip >> 24) & 0xff,
++                        ntohs(sin->sin_port), ifindex);
++            } else {
++                int saved = errno;
++                atomic_fetch_add(&cgb_bind_fail, 1);
++                fprintf(stderr,
++                        "[minimuxer] [bind] connect scoping failed ifindex=%d errno=%d — proceeding unbound\n",
++                        ifindex, saved);
++                errno = saved;
++            }
++        }
++    }
++
++    return cgb_real_connect(fd, addr, len);
++}
++
++// dyld interposition: replaces the imported connect symbol for the whole image.
++// A static archive is fine here because the connect() reference inside the
++// prebuilt library is an undefined symbol resolved by dyld at load time.
++#define CGB_DYLD_INTERPOSE(replacement, replacee)                               \
++    __attribute__((used)) static struct {                                        \
++        const void *replacement;                                                 \
++        const void *replacee;                                                    \
++    } _cgb_interpose_##replacee __attribute__((section("__DATA,__interpose"))) = { \
++        (const void *)(unsigned long)&replacement,                               \
++        (const void *)(unsigned long)&replacee                                   \
++    };
++
++CGB_DYLD_INTERPOSE(cgb_connect, connect)
+\ No newline at end of file
+diff --git a/DeviceGateway/connectbinding/include/ConnectBinding.h b/DeviceGateway/connectbinding/include/ConnectBinding.h
+new file mode 100644
+index 0000000..af0964c
+--- /dev/null
++++ b/DeviceGateway/connectbinding/include/ConnectBinding.h
+@@ -0,0 +1,37 @@
++#ifndef CGB_CONNECT_BINDING_H
++#define CGB_CONNECT_BINDING_H
++
++#include <stdint.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++/// Arms the process-wide connect() interposer for one device peer.
++///
++/// `ip_network_order` must be exactly what the kernel sees in
++/// sockaddr_in.sin_addr.s_addr (network byte order). `ifindex` is the tunnel
++/// interface index; zero or negative disarms.
++///
++/// The address and the interface index are published as a single atomic value,
++/// so a reader can never observe a new address paired with an old index.
++void cgb_set_target(uint32_t ip_network_order, int32_t ifindex);
++
++/// Disarms the interposer; connect() calls fall straight through.
++void cgb_clear_target(void);
++
++/// 1 once the original connect() has been resolved, 0 before that.
++/// Resolution happens once, thread-safely, on the first intercepted call.
++int32_t cgb_interposer_ready(void);
++
++/// Number of connect() calls that were successfully scoped.
++int32_t cgb_bound_count(void);
++
++/// Number of connect() calls that matched the target but failed to scope.
++int32_t cgb_bind_failure_count(void);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif /* CGB_CONNECT_BINDING_H */
+\ No newline at end of file
+diff --git a/Package.swift b/Package.swift
+index 9d2057d..8fce187 100644
+--- a/Package.swift
++++ b/Package.swift
+@@ -41,6 +41,7 @@ let package = Package(
+                 .product(name: "DeviceGatewayAPI", package: "DeviceGateway"),
+                 .product(name: "IdeviceGateway", package: "DeviceGateway"),
+                 .product(name: "LibimobiledeviceGateway", package: "DeviceGateway"),
++                .product(name: "IdeviceConnectBinding", package: "DeviceGateway"),
+                 "EMProxy",
+                 .product(name: "ZIPFoundation", package: "ZIPFoundation")
+             ],
+diff --git a/Sources/Services/DeviceConnectionManager.swift b/Sources/Services/DeviceConnectionManager.swift
+index e1d1fa8..bd7a58a 100644
+--- a/Sources/Services/DeviceConnectionManager.swift
++++ b/Sources/Services/DeviceConnectionManager.swift
+@@ -9,6 +9,10 @@
+ import Foundation
+ internal import MinimuxerCommon
+ internal import DeviceGatewayAPI
++import IdeviceConnectBinding
++#if canImport(Darwin)
++import Darwin
++#endif
+ 
+ actor DeviceConnectionManager {
+     let deviceProvider: DeviceProvider
+@@ -33,6 +37,10 @@ actor DeviceConnectionManager {
+     var remoteServerIp: String?
+     var isRemoteServerIpReachable = false
+ 
++    // 0007: last value pushed into the connect() interposer, used only to keep
++    // the log quiet when nothing changed.
++    private var connectBindingSignature: String? = nil
++
+     private let lock = NSLock()
+     private nonisolated(unsafe) var cachedDeviceProbeTimeout: Int
+ 
+@@ -63,14 +71,23 @@ actor DeviceConnectionManager {
+         connectionConfigCache?.getConnectionMode() ?? .notConfigured
+     }
+ 
+-    private func tcpProbe(_ ip: String?) async -> Bool {
++    // 0007: `boundIfaceIndex` scopes the probe socket to the tunnel. On iOS 16
++    // the peer route is interface-scoped, so an unbound probe is routed out of
++    // the physical interface and times out even though the tunnel is healthy.
++    // Passing nil keeps the previous unbound behaviour (override/remote paths).
++    private func tcpProbe(_ ip: String?, boundIfaceIndex: Int32? = nil) async -> Bool {
+         guard let ip, !ip.isEmpty else {
+             debugLog("[minimuxer] [iface] tcpProbe skipped — IP is nil or empty")
+             return false
+         }
+         let currentProtocol = gateway.pairingFileType
+         let currentPort = gateway.servicePort
+-        var reachable = NetworkUtils.testTCP(ip: ip, port: currentPort, timeoutMs: deviceProbeTimeout)
++        var reachable = NetworkUtils.testTCP(
++            ip: ip,
++            port: currentPort,
++            timeoutMs: deviceProbeTimeout,
++            boundIfaceIndex: boundIfaceIndex
++        )
+ 
+         if !reachable, let resolver = connectionConfigCache?.resolveServicePort {
+             let current = ServicePort(protocolType: currentProtocol, port: currentPort)
+@@ -78,7 +95,12 @@ actor DeviceConnectionManager {
+ 
+             if resolved.port != currentPort {
+                 // retry probe after resolving new target port
+-                let newPortReachable = NetworkUtils.testTCP(ip: ip, port: resolved.port, timeoutMs: deviceProbeTimeout)
++                let newPortReachable = NetworkUtils.testTCP(
++                    ip: ip,
++                    port: resolved.port,
++                    timeoutMs: deviceProbeTimeout,
++                    boundIfaceIndex: boundIfaceIndex
++                )
+                 if newPortReachable {
+                     gateway.setPort(resolved.port, for: currentProtocol)
+                     reachable = true
+@@ -97,6 +119,7 @@ actor DeviceConnectionManager {
+         switch connectionMode {
+             case .notConfigured:
+                 debugLog("[minimuxer] [iface] connection mode not configured. skipping refresh...")
++                clearConnectBinding(reason: "connection mode not configured")
+                 return false
+             
+             case .localVPN:
+@@ -169,6 +192,8 @@ actor DeviceConnectionManager {
+                 // 0006 diagnostics: runs after all state above is settled and
+                 // only writes to the log.
+                 await runBoundInterfaceDiagnostics()
++                // 0007: scope the real lockdown/heartbeat socket to the tunnel.
++                applyConnectBinding()
+                 return true
+ 
+             case .remoteServer:
+@@ -200,6 +225,9 @@ actor DeviceConnectionManager {
+                   • remote server reachable: \(isRemoteServerIpReachable)
+                 
+                 """)
++                // 0007: this mode never uses the tunnel peer, so make sure the
++                // interposer is not still scoping to a stale tunnel address.
++                clearConnectBinding(reason: "remote server mode")
+                 return true
+         }
+     }
+@@ -283,6 +311,50 @@ actor DeviceConnectionManager {
+         debugLog("[minimuxer] [diag] dual probe finished — diagnostic only, endpoint untouched (derivedPeerIp=\(derivedPeerIp ?? "nil"), endpointReachable=\(isDerivedPeerIpReachable))")
+     }
+ 
++    // MARK: - 0007 connect scoping (real connection path)
++
++    // Points the process-wide connect() interposer at the resolved tunnel peer.
++    // The lockdown and heartbeat sockets are opened inside the prebuilt idevice
++    // xcframework, which never hands us the descriptor; scoping them through
++    // the interposer is what makes those connections use the tunnel instead of
++    // the physical interface's route. Cleared outside .localVPN so override and
++    // remote-server setups keep their original path.
++    private func applyConnectBinding() {
++        guard getPreferredConnectionMode() == .localVPN,
++              let peer = derivedPeerIp,
++              let tunnel = vpnIface else {
++            clearConnectBinding(reason: "no local VPN peer")
++            return
++        }
++        var addr = in_addr()
++        guard inet_pton(AF_INET, peer, &addr) == 1 else {
++            clearConnectBinding(reason: "unparsable peer \(peer)")
++            return
++        }
++        let ifIndex = Int32(bitPattern: UInt32(tunnel.interfaceIndex))
++        let port = gateway.servicePort
++        let previous = connectBindingSignature
++        let current = "\(peer):\(port)#\(ifIndex)"
++        // Address and interface index are published as one atomic value inside
++        // the shim, so a concurrent reader cannot see a new address with a
++        // stale index. Every port on this peer is scoped: lockdownd (62078),
++        // remote pairing (49152) and any service port the framework opens all
++        // belong on the tunnel, and no other component uses this address.
++        cgb_set_target(addr.s_addr, ifIndex)
++        connectBindingSignature = current
++        if previous != current {
++            debugLog("[minimuxer] [bind] connect scoping armed — target=\(peer) all-ports (service \(port)) iface=\(tunnel.name)#\(tunnel.interfaceIndex) interposerReady=\(cgb_interposer_ready())")
++        }
++    }
++
++    private func clearConnectBinding(reason: String) {
++        cgb_clear_target()
++        if connectBindingSignature != nil {
++            debugLog("[minimuxer] [bind] connect scoping cleared — \(reason)")
++            connectBindingSignature = nil
++        }
++    }
++
+     static func resolveCandidateTunnels(from interfaces: Set<NetInfo>) -> [TunnelNetInfo] {
+         let tunnels = interfaces
+             .compactMap { $0 as? TunnelNetInfo }
+@@ -324,7 +396,10 @@ actor DeviceConnectionManager {
+         // parallelized tcp service port probing on all candidate ips
+         let resolved = await withTaskGroup(of: CandidatePeer?.self, returning: CandidatePeer?.self) { group in
+             for candidate in candidates {
+-                group.addTask { await self.tcpProbe(candidate.ip) ? candidate : nil }
++                // 0007: probe with the tunnel scoped to the socket so the
++                // interface-scoped peer route is matched.
++                let ifIndex = Int32(bitPattern: UInt32(candidate.tunnel.interfaceIndex))
++                group.addTask { await self.tcpProbe(candidate.ip, boundIfaceIndex: ifIndex) ? candidate : nil }
+             }
+             for await case let candidate? in group {
+                 group.cancelAll()
+-- 
+2.34.1
+
