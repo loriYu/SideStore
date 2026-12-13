@@ -1,0 +1,810 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: SideStore build
+Date: Sun, 13 Dec 2026 16:20:00 +0800
+Subject: [PATCH 4/4] vpn: raw iface/route diagnostics with hardened route bounds
+
+Raw getifaddrs and NET_RT_DUMP diagnostics are emitted through an immutable
+independent switch so they survive quiet scans; the ordinary verbose NetInfo
+listing still follows `quiet`.
+
+Socket address parsing:
+- sockaddrIPv4At / sockaddrIPv6At parse from the validated raw buffer. The
+  base sockaddr header is read first, then sa_family and saLen are both checked
+  before in_addr / in6_addr is touched: v4 requires AF_INET + saLen >= 16,
+  v6 requires AF_INET6 + saLen >= 28. An address-family mismatch (e.g. an IPv6
+  netmask passed to the v4 parser) is rejected instead of parsed as a legal
+  address.
+- RTAX_NETMASK / RTAX_GENMASK only enter the IPv4 mask parser when the family
+  is AF_INET. Non-v4 masks keep their raw diagnostic record and are not turned
+  into a bogus IPv4 mask; there is no IPv6 mask parser in this change. Legal
+  IPv4 route masks are parsed as before.
+
+Route message handling:
+- A message that failed to parse a slot is kept only as a RawRouteRecord
+  diagnostic; it is not appended as a partial RouteEntry. msgLen has been
+  validated, so the cursor advances by msgLen to the next message safely.
+- RawRouteRecord storage is capped at maxRawRoutes; an independent counter
+  totalRouteMessages counts every message traversed. The raw message dump
+  reports total / saved / shown / truncated.
+- Each message computes its own messageEnd; rtm_msglen must be at least the
+  rt_msghdr size and offset + msgLen must not exceed the validated buffer
+  length. The second sysctl length is checked (>0, within allocation) before
+  any buffer access; all bounds use the validated effective length.
+- AF_LINK is classified as link-layer (sockaddr_dl) in every RTAX slot.
+
+Interface record diagnostics:
+- Every getifaddrs record is collected; selection retains AF_INET first, then
+  AF_INET6, then other families, with at most 8 shown per interface and real
+  total/shown/truncated counts. A v4 parse-failure reason is attached to the
+  same raw record instead of adding a second record. utun/ipsec interfaces keep
+  priority; scan and NetInfo construction are unchanged.
+
+Tunnel/peer decoupling: with no valid peer candidates, retain the first
+tunnel; with candidates but every probe failing, retain the first candidate's
+tunnel, otherwise the first tunnel. The endpoint stays unattached until a peer
+actually answers on the service port. Peer filters, TCP reachability gate,
+port numbers, pairing files, Anisette, Apple ID, backend selection, the
+heartbeat protocol and handshake timing are unchanged.
+
+diff --git a/Sources/Services/DeviceConnectionManager.swift b/Sources/Services/DeviceConnectionManager.swift
+--- a/Sources/Services/DeviceConnectionManager.swift
++++ b/Sources/Services/DeviceConnectionManager.swift
+@@ -208,7 +208,7 @@
+     }
+ 
+     static func resolveCandidateTunnels(from interfaces: Set<NetInfo>) -> [TunnelNetInfo] {
+-        interfaces
++        let tunnels = interfaces
+             .compactMap { $0 as? TunnelNetInfo }
+             // A utun may also carry a link-local IPv6 address; it must not be
+             // excluded just because v6 is present. IPv4 is still required so a
+@@ -218,6 +218,8 @@
+                 !$0.interfaceAddresses.v4.isEmpty
+             }
+             .sorted { $0.name < $1.name }
++        debugLog("[minimuxer] [iface] tunnel discovery: interfaces=\(interfaces.count) utun-tunnels=\(tunnels.count)")
++        return tunnels
+     }
+ 
+     static func resolveCandidatePeers(from interfaces: Set<NetInfo>) -> [CandidatePeer] {
+@@ -225,9 +227,23 @@
+     }
+ 
+     private func resolveLocalVPNTunnel(from interfaces: Set<NetInfo>) async -> (tunnel: TunnelNetInfo?, candidatePeer: CandidatePeer?, isReachable: Bool) {
+-        // pick all candidate peer ips
+-        let candidates = Self.resolveCandidatePeers(from: interfaces)
+-        guard let firstCandidate = candidates.first else { return (nil, nil, false) }
++        // Tunnel discovery and peer candidate discovery are decoupled: a tunnel
++        // may be alive while no valid peer candidate exists yet. The tunnel is
++        // retained for diagnostics, but the endpoint stays unattached until a
++        // peer actually answers on the service port.
++        let tunnels = Self.resolveCandidateTunnels(from: interfaces)
++        let candidates = tunnels.flatMap { Self.resolveCandidatePeers(for: $0) }
++        debugLog("[minimuxer] [iface] peer candidates=\(candidates.count) for tunnels=\(tunnels.count)")
++
++        guard let firstTunnel = tunnels.first else {
++            debugLog("[minimuxer] [iface] no utun tunnel candidate discovered")
++            return (nil, nil, false)
++        }
++
++        guard !candidates.isEmpty else {
++            debugLog("[minimuxer] [iface] tunnel \(firstTunnel.name) retained, but no valid peer candidate")
++            return (firstTunnel, nil, false)
++        }
+ 
+         // parallelized tcp service port probing on all candidate ips
+         let resolved = await withTaskGroup(of: CandidatePeer?.self, returning: CandidatePeer?.self) { group in
+@@ -247,9 +263,11 @@
+ 
+         // No peer answered on the service port yet. Keep the discovered tunnel
+         // so the diagnostics report its real addresses/routes instead of
+-        // dropping the interface and reporting nil everywhere. The endpoint
+-        // stays unattached until a candidate becomes reachable.
+-        return (firstCandidate.tunnel, nil, false)
++        // dropping the interface and reporting nil everywhere. Prefer the
++        // tunnel owning the first peer candidate when multiple utuns exist,
++        // otherwise fall back to the first tunnel. The endpoint stays
++        // unattached until a candidate becomes reachable.
++        return (candidates.first?.tunnel ?? firstTunnel, nil, false)
+     }
+ 
+     private static func parseIPv4(_ ip: String) -> UInt32? {
+@@ -264,30 +282,31 @@
+     }
+ 
+     private static func isValidCandidatePeer(_ ip: String, mask: String?, for tunnel: TunnelNetInfo) -> Bool {
+-        guard !ip.isEmpty,
+-               ip != "0.0.0.0",             // reject catch all  addr (not unicast connectable)
+-               ip != "default",             // reject default    addr (not unicast connectable)
+-               ip != "255.255.255.255",     // reject broadcast  addr (not unicast connectable)
+-              !ip.hasPrefix("127."),        // reject localhost  addr (not preferred coz ourself)
+-              !ip.hasPrefix("224."),        // reject multicast  addr (not unicast connectable)
+-              !ip.hasPrefix("239.") else    // private multicast addr (not unicast connectable)
+-        {
+-            return false
+-        }
++        rejectReason(ip, mask: mask, for: tunnel) == nil
++    }
++
++    // Returns nil when the peer is acceptable, otherwise a short reason code
++    // used only for diagnostics. The reachability gate itself is unchanged.
++    private static func rejectReason(_ ip: String, mask: String?, for tunnel: TunnelNetInfo) -> String? {
++        guard !ip.isEmpty else { return "empty ip" }
++        guard ip != "0.0.0.0" else { return "catch-all 0.0.0.0" }
++        guard ip != "default" else { return "default route" }
++        guard ip != "255.255.255.255" else { return "broadcast" }
++        guard !ip.hasPrefix("127.") else { return "loopback" }
++        guard !ip.hasPrefix("224."), !ip.hasPrefix("239.") else { return "multicast" }
+ 
+         // Reject subnet network base and broadcast addresses derived from the route mask.
+         if let raw = parseIPv4(ip),
+            let maskRaw = mask.flatMap(parseIPv4) {
+             let networkBase = raw & maskRaw
+             let broadcast = networkBase | ~maskRaw
+-            if raw == networkBase || raw == broadcast {
+-                return false
+-            }
++            if raw == networkBase { return "subnet network base" }
++            if raw == broadcast { return "subnet broadcast" }
+         }
+ 
+         // Reject self-addresses
+         let isSelf = tunnel.interfaceAddresses.v4.contains { $0.host == ip }
+-        return !isSelf
++        return isSelf ? "self address" : nil
+     }
+ 
+     private static func resolveCandidatePeers(for tunnel: TunnelNetInfo) -> [CandidatePeer] {
+@@ -295,7 +314,12 @@
+         var seen = Set<String>()
+ 
+         func addCandidate(_ ip: String?, mask: String?) {
+-            guard let ip = ip, isValidCandidatePeer(ip, mask: mask, for: tunnel), !seen.contains(ip) else { return }
++            guard let ip = ip else { return }
++            if let reason = rejectReason(ip, mask: mask, for: tunnel) {
++                debugLog("[minimuxer] [iface] peer candidate rejected: \(ip) (\(reason))")
++                return
++            }
++            guard !seen.contains(ip) else { return }
+             seen.insert(ip)
+             let candidate = CandidatePeer(tunnel: tunnel, ip: ip, mask: mask)
+             candidates.append(candidate)
+
+diff --git a/Sources/Services/NetworkIfaceScanner.swift b/Sources/Services/NetworkIfaceScanner.swift
+--- a/Sources/Services/NetworkIfaceScanner.swift
++++ b/Sources/Services/NetworkIfaceScanner.swift
+@@ -20,19 +20,83 @@
+     return String(cString: buf)
+ }
+ 
+-private func sockaddrIPv4(_ sa: inout sockaddr) -> UInt32? {
+-    var buf = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+-    guard getnameinfo(&sa, socklen_t(sa.sa_len), &buf, socklen_t(buf.count), nil, 0, NI_NUMERICHOST) == 0,
+-          let s = String(validatingUTF8: buf) else { return nil }
+-    var a = in_addr()
+-    return inet_pton(AF_INET, s, &a) == 1 ? a.s_addr.bigEndian : nil
++// Parse an IPv4 address directly from the validated raw sockaddr buffer. The
++// caller has already checked the message/interface bounds and the base sockaddr
++// header; family and length are checked before reading in_addr at offset 4.
++private func sockaddrIPv4At(_ ptr: UnsafeRawPointer, saLen: Int) -> UInt32? {
++    let base = ptr.assumingMemoryBound(to: sockaddr.self).pointee
++    guard base.sa_family == UInt8(AF_INET), saLen >= minSockaddrInet else { return nil }
++    let inAddr = ptr.advanced(by: 4).assumingMemoryBound(to: in_addr.self).pointee
++    return inAddr.s_addr.bigEndian
+ }
+ 
+-private func sockaddrIPv6(_ sa: inout sockaddr) -> String? {
++// Parse an IPv6 address directly from the validated raw sockaddr_in6 buffer.
++// sockaddr_in6 (28 bytes) is larger than the base sockaddr (16), so it must
++// NOT be read through a local base-sockaddr copy: inet_ntop takes the raw
++// in6_addr at offset 8. Family and length are checked before that read; the
++// caller has already checked the message/buffer bounds.
++private func sockaddrIPv6At(_ ptr: UnsafeRawPointer, saLen: Int) -> String? {
++    let base = ptr.assumingMemoryBound(to: sockaddr.self).pointee
++    guard base.sa_family == UInt8(AF_INET6), saLen >= minSockaddrInet6 else { return nil }
+     var buf = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
+-    guard getnameinfo(&sa, socklen_t(sa.sa_len), &buf, socklen_t(buf.count), nil, 0, NI_NUMERICHOST) == 0,
+-          let s = String(validatingUTF8: buf) else { return nil }
+-    return s.components(separatedBy: "%").first ?? s
++    guard inet_ntop(AF_INET6, ptr.advanced(by: 8), &buf, socklen_t(buf.count)) != nil else { return nil }
++    return String(cString: buf).components(separatedBy: "%").first
++}
++
++// MARK: - Raw diagnostic descriptions (bounded)
++
++private let maxRawInterfaces = 12
++private let maxRawEntriesPerIface = 8
++private let maxRawRoutes = 20
++
++// Immutable diagnostic switch: raw interface/route records are emitted
++// regardless of the `quiet` scan flag. The ordinary verbose NetInfo listing
++// still follows `quiet`; this does not change discovery, filtering or
++// reachability logic. Kept immutable to avoid mutable static state under
++// Swift 6 strict concurrency checking.
++internal enum RawDiagnosticsSwitch {
++    static let enabled: Bool = true
++}
++
++private struct RawIfaceLine {
++    let family: UInt8
++    var text: String
++}
++
++private func rawLinePriority(_ family: UInt8) -> Int {
++    if family == UInt8(AF_INET) { return 0 }
++    if family == UInt8(AF_INET6) { return 1 }
++    return 2
++}
++
++private func isTunnelInterfaceName(_ name: String) -> Bool {
++    let lower = name.lowercased()
++    return lower.hasPrefix("utun") || lower.hasPrefix("ipsec")
++}
++
++private func familyLabel(_ family: UInt8) -> String {
++    switch Int32(family) {
++    case AF_INET: "AF_INET"
++    case AF_INET6: "AF_INET6"
++    case AF_LINK: "AF_LINK"
++    case AF_UNSPEC: "AF_UNSPEC"
++    default: "AF_\(family)"
++    }
++}
++
++private func describeSockaddr(_ saPtr: UnsafeMutablePointer<sockaddr>?) -> String {
++    guard let saPtr = saPtr else { return "nil" }
++    let sa = saPtr.pointee
++    let fam = familyLabel(sa.sa_family)
++    let saLen = Int(sa.sa_len)
++    let raw = UnsafeRawPointer(saPtr)
++    if sa.sa_family == UInt8(AF_INET), let raw4 = sockaddrIPv4At(raw, saLen: saLen), let str = ipv4String(raw4) {
++        return "\(fam)(\(sa.sa_family)) len=\(saLen) addr=\(str)"
++    }
++    if sa.sa_family == UInt8(AF_INET6), let str = sockaddrIPv6At(raw, saLen: saLen) {
++        return "\(fam)(\(sa.sa_family)) len=\(saLen) addr=\(str)"
++    }
++    return "\(fam)(\(sa.sa_family)) len=\(saLen) addr=<unparseable>"
+ }
+ 
+ internal struct IPv4Info: Hashable, Sendable {
+@@ -44,10 +108,10 @@
+ 
+     init?(ifa: ifaddrs) {
+         guard
+-            var addr = ifa.ifa_addr?.pointee,
+-            var mask = ifa.ifa_netmask?.pointee,
+-            let hostRaw = sockaddrIPv4(&addr),
+-            let maskRaw = sockaddrIPv4(&mask),
++            let addrPtr = ifa.ifa_addr,
++            let maskPtr = ifa.ifa_netmask,
++            let hostRaw = sockaddrIPv4At(UnsafeRawPointer(addrPtr), saLen: Int(addrPtr.pointee.sa_len)),
++            let maskRaw = sockaddrIPv4At(UnsafeRawPointer(maskPtr), saLen: Int(maskPtr.pointee.sa_len)),
+             let hostStr = ipv4String(hostRaw),
+             let maskStr = ipv4String(maskRaw)
+         else { return nil }
+@@ -122,6 +186,12 @@
+ private let RTF_GATEWAY: Int32 = 0x2
+ private let RTF_HOST: Int32 = 0x4
+ 
++// Minimum byte length for each sockaddr family used when validating route
++// dump entries. sockaddr_in = 16, sockaddr_in6 = 28, sockaddr_dl = 20.
++private let minSockaddrInet = 16
++private let minSockaddrInet6 = 28
++private let minSockaddrDl = 20
++
+ private struct rt_metrics {
+     var rmx_locks: UInt32 = 0
+     var rmx_mtu: UInt32 = 0
+@@ -152,7 +222,10 @@
+ }
+ 
+ private func sockaddrNetmaskIPv4(_ cursor: UnsafeRawPointer, saLen: Int) -> UInt32? {
+-    guard saLen > 0 else { return 0 }
++    // Defensive minimum: an IPv4 mask must carry a full sockaddr_in (16
++    // bytes). Callers already gate on AF_INET + saLen >= minSockaddrInet, so
++    // legal IPv4 masks parse unchanged; a shorter/partial struct is rejected.
++    guard saLen >= minSockaddrInet else { return nil }
+     var rawBytes: [UInt8] = [0, 0, 0, 0]
+     let sinAddrOffset = 4
+     for b in 0..<4 {
+@@ -187,6 +260,30 @@
+     let flags: Int32
+ }
+ 
++// Raw NET_RT_DUMP message diagnostic record. Mirrors the kernel rt_msghdr
++// header fields plus per-sockaddr family/length/result strings. Purely
++// diagnostic; the parsed RouteEntry values above are unchanged.
++private struct RawRouteRecord {
++    let msglen: UInt16
++    let index: UInt16
++    let flags: Int32
++    let addrsBitmap: Int32
++    let slots: [String]
++    let failure: String?
++}
++
++private func routeSlotName(_ slot: Int32) -> String {
++    switch slot {
++    case RTAX_DST: "dst"
++    case RTAX_GATEWAY: "gateway"
++    case RTAX_NETMASK: "mask"
++    case RTAX_GENMASK: "genmask"
++    case RTAX_IFP: "ifp"
++    case RTAX_IFA: "ifa"
++    default: "rtax\(slot)"
++    }
++}
++
+ 
+ internal final class RouteSnapshot: Sendable {
+     let entries: [RouteEntry]
+@@ -225,36 +322,72 @@
+     private static func dumpRoutes() -> [RouteEntry] {
+         var mib: [Int32] = [CTL_NET, PF_ROUTE, 0, AF_UNSPEC, NET_RT_DUMP, 0]
+         var neededLen = 0
+-        guard sysctl(&mib, u_int(mib.count), nil, &neededLen, nil, 0) == 0, 
+-              neededLen > 0 else 
+-        { 
+-            return [] 
+-        }
+-
+-        var buffer = [UInt8](repeating: 0, count: neededLen)
+-        guard sysctl(&mib, u_int(mib.count), &buffer, &neededLen, nil, 0) == 0 else { 
+-            return [] 
++        guard sysctl(&mib, u_int(mib.count), nil, &neededLen, nil, 0) == 0,
++              neededLen > 0 else
++        {
++            debugLog("[minimuxer] [route] NET_RT_DUMP sysctl failed or empty (neededLen=\(neededLen))")
++            return []
++        }
++
++        let allocatedLen = neededLen
++        var buffer = [UInt8](repeating: 0, count: allocatedLen)
++        guard sysctl(&mib, u_int(mib.count), &buffer, &neededLen, nil, 0) == 0 else {
++            debugLog("[minimuxer] [route] NET_RT_DUMP second sysctl read failed")
++            return []
++        }
++        // The second sysctl may shrink neededLen; do not assume it stays within
++        // the allocation. Reject an invalid length before any buffer access.
++        guard neededLen > 0, neededLen <= allocatedLen else {
++            debugLog("[minimuxer] [route] NET_RT_DUMP second sysctl returned invalid len=\(neededLen) allocated=\(allocatedLen)")
++            return []
+         }
++        let effectiveLen = neededLen
+ 
+         var entries: [RouteEntry] = []
++        var rawRecords: [RawRouteRecord] = []
++        var totalRouteMessages = 0
++        var malformedMessages = 0
++        var slotFailedMessages = 0
++        var truncatedMessages = 0
+         var offset = 0
++        let hdrSize = MemoryLayout<rt_msghdr>.size
+ 
+         buffer.withUnsafeMutableBytes { raw in
+-            while offset + MemoryLayout<rt_msghdr>.size <= neededLen {
+-                let msgPtr = raw.baseAddress!.advanced(by: offset)
++            let bufferBase = raw.baseAddress!
++            let bufferEnd = bufferBase.advanced(by: effectiveLen)
++
++            while offset + hdrSize <= effectiveLen {
++                totalRouteMessages += 1
++                let msgPtr = bufferBase.advanced(by: offset)
+                 let rtm = msgPtr.assumingMemoryBound(to: rt_msghdr.self).pointee
+                 let msgLen = Int(rtm.rtm_msglen)
+-                guard msgLen > 0 else { 
+-                    return 
++
++                // Validate the message header and its boundary against the
++                // whole buffer. A malformed msgLen means the next message
++                // boundary cannot be recovered safely, so stop instead of
++                // continuing with a misaligned parse.
++                guard msgLen >= hdrSize else {
++                    malformedMessages += 1
++                    debugLog("[minimuxer] [route] abnormal message: offset=\(offset) msgLen=\(msgLen) parsed=\(entries.count) reason=msgLen smaller than rt_msghdr; stopping route scan")
++                    break
++                }
++                guard offset + msgLen <= effectiveLen else {
++                    malformedMessages += 1
++                    debugLog("[minimuxer] [route] abnormal message: offset=\(offset) msgLen=\(msgLen) buffer=\(effectiveLen) parsed=\(entries.count) reason=message exceeds buffer; stopping route scan")
++                    break
+                 }
+ 
+-                var cursor = msgPtr.advanced(by: MemoryLayout<rt_msghdr>.size)
++                let messageEnd = msgPtr.advanced(by: msgLen)
++                // Every sockaddr is bounded by both this message and the whole
++                // buffer; a slot must not read past messageEnd into the next route.
++                let readLimit = messageEnd < bufferEnd ? messageEnd : bufferEnd
++                var cursor = msgPtr.advanced(by: hdrSize)
+                 var destIPv4: String? = nil
+                 var destIPv4Raw: UInt32? = nil
+                 var destIPv4Mask: String? = nil
+                 var destIPv4MaskRaw: UInt32? = nil
+                 var destIPv6: String? = nil
+-                
++
+                 var ifaceIPv4: String? = nil
+                 var ifaceIPv4Raw: UInt32? = nil
+                 var ifaceIPv4Mask: String? = nil
+@@ -265,26 +398,93 @@
+                 var gwIPv4Raw: UInt32? = nil
+                 var gwIPv6: String? = nil
+ 
++                var slotDescriptors: [String] = []
++                var slotFailure: String? = nil
++
+                 for i in 0..<Int(RTAX_MAX) {
+                     guard (rtm.rtm_addrs & (1 << i)) != 0 else { continue }
++                    let slot = Int32(i)
++                    let slotName = routeSlotName(slot)
+ 
++                    // Bounds guard before reading the sockaddr header byte; if
++                    // the slot runs past this message, stop parsing this message
++                    // and record the failure instead of reading OOB.
++                    guard cursor < readLimit else {
++                        slotFailure = "\(slotName): cursor out of message bounds"
++                        break
++                    }
++                    // The base sockaddr header (sa_len + sa_family) must fit
++                    // before any struct field is read.
++                    let baseSize = MemoryLayout<sockaddr>.size
++                    guard cursor.advanced(by: baseSize) <= readLimit else {
++                        slotFailure = "\(slotName): sockaddr base header out of message bounds"
++                        break
++                    }
+                     let saLenByte = cursor.load(as: UInt8.self)
+-                    let saLen = saLenByte == 0 ? MemoryLayout<sockaddr>.size : Int(saLenByte)
++                    let saLen = saLenByte == 0 ? baseSize : Int(saLenByte)
++                    guard saLen >= baseSize else {
++                        slotFailure = "\(slotName): saLen \(saLen) below sockaddr base (\(baseSize))"
++                        break
++                    }
++                    let alignedLen = roundUp(saLen)
++                    guard cursor.advanced(by: alignedLen) <= readLimit else {
++                        slotFailure = "\(slotName): saLen \(saLen) exceeds remaining route message"
++                        break
++                    }
+ 
+-                    if i == Int(RTAX_NETMASK) {
+-                        if let raw = sockaddrNetmaskIPv4(cursor, saLen: saLen) {
+-                            destIPv4MaskRaw = raw
+-                            destIPv4Mask = ipv4String(raw)
++                    let sa = cursor.assumingMemoryBound(to: sockaddr.self).pointee
++                    let fam = sa.sa_family
++                    // Per-family minimum struct length before interpreting the
++                    // address; a too-short entry must not be dereferenced past
++                    // the valid bytes.
++                    let minStruct: Int
++                    if fam == UInt8(AF_INET) {
++                        minStruct = minSockaddrInet
++                    } else if fam == UInt8(AF_INET6) {
++                        minStruct = minSockaddrInet6
++                    } else if fam == UInt8(AF_LINK) {
++                        minStruct = minSockaddrDl
++                    } else {
++                        minStruct = baseSize
++                    }
++                    guard saLen >= minStruct else {
++                        slotFailure = "\(slotName): \(familyLabel(fam))(\(fam)) saLen \(saLen) < required \(minStruct)"
++                        slotDescriptors.append("\(slotName) \(familyLabel(fam))(\(fam)) len=\(saLen) result=<length invalid>")
++                        break
++                    }
++                    var result = "<unparseable>"
++
++                    if fam == UInt8(AF_LINK) {
++                        // Link-layer sockaddr_dl in any slot: classify as
++                        // link-layer, do not treat it as a plain parse failure.
++                        result = "link-layer (sockaddr_dl)"
++                    } else if i == Int(RTAX_NETMASK) {
++                        // The IPv4 mask parser only applies to AF_INET; an AF_INET6
++                        // mask must not be read as an IPv4 mask. There is no IPv6
++                        // mask parser here, so non-v4 masks stay diagnostic only.
++                        if fam == UInt8(AF_INET) {
++                            if let raw = sockaddrNetmaskIPv4(cursor, saLen: saLen) {
++                                destIPv4MaskRaw = raw
++                                destIPv4Mask = ipv4String(raw)
++                                result = destIPv4Mask ?? "<unparseable>"
++                            }
++                        } else {
++                            result = "<non-IPv4 mask, not parsed>"
+                         }
+                     } else if i == Int(RTAX_GENMASK) {
+-                        if let raw = sockaddrNetmaskIPv4(cursor, saLen: saLen) {
+-                            ifaceIPv4MaskRaw = raw
+-                            ifaceIPv4Mask = ipv4String(raw)
++                        if fam == UInt8(AF_INET) {
++                            if let raw = sockaddrNetmaskIPv4(cursor, saLen: saLen) {
++                                ifaceIPv4MaskRaw = raw
++                                ifaceIPv4Mask = ipv4String(raw)
++                                result = ifaceIPv4Mask ?? "<unparseable>"
++                            }
++                        } else {
++                            result = "<non-IPv4 mask, not parsed>"
+                         }
+                     } else if i == Int(RTAX_DST) || i == Int(RTAX_IFA) || i == Int(RTAX_GATEWAY) {
+-                        var sa = cursor.assumingMemoryBound(to: sockaddr.self).pointee
+-                        if sa.sa_family == UInt8(AF_INET), let raw = sockaddrIPv4(&sa) {
++                        if fam == UInt8(AF_INET), let raw = sockaddrIPv4At(cursor, saLen: saLen) {
+                             let str = ipv4String(raw)
++                            result = str
+                             if i == Int(RTAX_DST) {
+                                 destIPv4 = str
+                                 destIPv4Raw = raw
+@@ -295,7 +495,8 @@
+                                 gwIPv4 = str
+                                 gwIPv4Raw = raw
+                             }
+-                        } else if sa.sa_family == UInt8(AF_INET6), let str = sockaddrIPv6(&sa) {
++                        } else if fam == UInt8(AF_INET6), let str = sockaddrIPv6At(cursor, saLen: saLen) {
++                            result = str
+                             if i == Int(RTAX_DST) {
+                                 destIPv6 = str
+                             } else if i == Int(RTAX_IFA) {
+@@ -306,35 +507,70 @@
+                         }
+                     }
+ 
+-                    cursor = cursor.advanced(by: roundUp(saLen))
++                    slotDescriptors.append("\(slotName) \(familyLabel(fam))(\(fam)) len=\(saLen) result=\(result)")
++                    cursor = cursor.advanced(by: alignedLen)
+                 }
+ 
+-                if (rtm.rtm_flags & RTF_HOST) != 0 && destIPv4MaskRaw == nil {
+-                    destIPv4MaskRaw = 0xFFFFFFFF
+-                    destIPv4Mask = "255.255.255.255"
++                // slotFailed is an independent per-message diagnostic: it
++                // overlaps neither saved nor truncated exclusively. A slot
++                // failure can be on a saved record or on a record later
++                // counted as truncated; the two dimensions are reported side
++                // by side rather than treated as nested buckets.
++                if slotFailure != nil {
++                    slotFailedMessages += 1
+                 }
+ 
+-                entries.append(RouteEntry(
+-                    destinationIPv4: destIPv4,
+-                    destinationIPv4Raw: destIPv4Raw,
+-                    destinationIPv4Mask: destIPv4Mask,
+-                    destinationIPv4MaskRaw: destIPv4MaskRaw,
+-                    destinationIPv6: destIPv6,
+-                    interfaceIPv4: ifaceIPv4,
+-                    interfaceIPv4Raw: ifaceIPv4Raw,
+-                    interfaceIPv4Mask: ifaceIPv4Mask,
+-                    interfaceIPv4MaskRaw: ifaceIPv4MaskRaw,
+-                    interfaceIPv6: ifaceIPv6,
+-                    gatewayIPv4: gwIPv4,
+-                    gatewayIPv4Raw: gwIPv4Raw,
+-                    gatewayIPv6: gwIPv6,
+-                    interfaceIndex: rtm.rtm_index,
+-                    flags: rtm.rtm_flags
+-                ))
++                // The raw message is kept for diagnostics, but storage is
++                // capped at maxRawRoutes; messages past the cap are counted
++                // as truncated and still parsed/traversed normally. A message
++                // that failed a slot must not be added to the valid entries as
++                // a partial RouteEntry; msgLen has already been validated, so
++                // the cursor advances safely to the next.
++                if rawRecords.count < maxRawRoutes {
++                    rawRecords.append(RawRouteRecord(
++                        msglen: rtm.rtm_msglen,
++                        index: rtm.rtm_index,
++                        flags: rtm.rtm_flags,
++                        addrsBitmap: rtm.rtm_addrs,
++                        slots: slotDescriptors,
++                        failure: slotFailure
++                    ))
++                } else {
++                    truncatedMessages += 1
++                }
++
++                if slotFailure == nil {
++                    if (rtm.rtm_flags & RTF_HOST) != 0 && destIPv4MaskRaw == nil {
++                        destIPv4MaskRaw = 0xFFFFFFFF
++                        destIPv4Mask = "255.255.255.255"
++                    }
++
++                    entries.append(RouteEntry(
++                        destinationIPv4: destIPv4,
++                        destinationIPv4Raw: destIPv4Raw,
++                        destinationIPv4Mask: destIPv4Mask,
++                        destinationIPv4MaskRaw: destIPv4MaskRaw,
++                        destinationIPv6: destIPv6,
++                        interfaceIPv4: ifaceIPv4,
++                        interfaceIPv4Raw: ifaceIPv4Raw,
++                        interfaceIPv4Mask: ifaceIPv4Mask,
++                        interfaceIPv4MaskRaw: ifaceIPv4MaskRaw,
++                        interfaceIPv6: ifaceIPv6,
++                        gatewayIPv4: gwIPv4,
++                        gatewayIPv4Raw: gwIPv4Raw,
++                        gatewayIPv6: gwIPv6,
++                        interfaceIndex: rtm.rtm_index,
++                        flags: rtm.rtm_flags
++                    ))
++                }
+                 offset += msgLen
+             }
+         }
+ 
++        if RawDiagnosticsSwitch.enabled {
++            debugLog(formatRawRouteDump(entries))
++            debugLog(formatRawMessageDump(rawRecords, total: totalRouteMessages, truncated: truncatedMessages, malformed: malformedMessages, slotFailed: slotFailedMessages))
++        }
+         return entries
+     }
+ }
+@@ -606,6 +842,12 @@
+         var flagsMap = [String: Int32]()
+         var orderedNames = [String]()
+         var seenNames = Set<String>()
++        // Raw getifaddrs records, kept for diagnostics before any NetInfo
++        // filtering or TunnelType classification takes place. Each record
++        // keeps its address family so v4/v6 entries can be retained first
++        // when the per-interface record cap is reached.
++        var rawIfaceEntries = [String: [RawIfaceLine]]()
++        var rawIfaceOrder = [String]()
+ 
+         var cur: UnsafeMutablePointer<ifaddrs>? = first
+         while let p = cur {
+@@ -621,6 +863,23 @@
+                     flagsMap[lowerName] = flags
+                 }
+ 
++                let rawFamily = e.ifa_addr?.pointee.sa_family ?? UInt8(AF_UNSPEC)
++                var rawLines = rawIfaceEntries[lowerName] ?? []
++                // Collect every raw record; family-prioritized selection and the
++                // per-interface output cap happen in the formatter, so a later
++                // AF_INET/AF_INET6 entry is not dropped behind early AF_LINK ones.
++                let addrDesc = describeSockaddr(e.ifa_addr)
++                let maskDesc = describeSockaddr(e.ifa_netmask)
++                let dstDesc = describeSockaddr(e.ifa_dstaddr)
++                rawLines.append(RawIfaceLine(
++                    family: rawFamily,
++                    text: "addr=\(addrDesc) mask=\(maskDesc) dstaddr=\(dstDesc)"
++                ))
++                if rawIfaceEntries[lowerName] == nil {
++                    rawIfaceOrder.append(name)
++                }
++                rawIfaceEntries[lowerName] = rawLines
++
+                 if let addr = e.ifa_addr {
+                     let family = addr.pointee.sa_family
+                     if family == UInt8(AF_INET) {
+@@ -629,24 +888,31 @@
+                             ifaceAddressesMap[lowerName] = IPAddresses(v4: cur.v4 + [v4], v6: cur.v6)
+ 
+                             if (flags & IFF_POINTOPOINT) != 0, let dstAddr = e.ifa_dstaddr {
+-                                var dst = dstAddr.pointee
+-                                if let dstHost = sockaddrIPv4(&dst), let dstStr = ipv4String(dstHost) {
++                                if let dstHost = sockaddrIPv4At(UnsafeRawPointer(dstAddr), saLen: Int(dstAddr.pointee.sa_len)),
++                                   let dstStr = ipv4String(dstHost) {
+                                     let dstV4 = IPv4Info(host: dstStr, mask: v4.mask, hostRaw: dstHost, maskRaw: v4.maskRaw)
+                                     let prev = linkLayerDestinationIPMap[lowerName]
+                                     linkLayerDestinationIPMap[lowerName] = IP(v4: dstV4, v6: prev?.v6)
+                                 }
+                             }
++                        } else if rawIfaceEntries[lowerName] != nil {
++                            // v4 entry present but IPv4Info could not be built:
++                            // attach the reason to this same raw record instead of
++                            // adding a second record, so total stays the real entry count.
++                            var lines = rawIfaceEntries[lowerName] ?? []
++                            if !lines.isEmpty {
++                                lines[lines.count - 1].text += " | v4 parse failed: addr/netmask missing or family mismatch"
++                            }
++                            rawIfaceEntries[lowerName] = lines
+                         }
+                     } else if family == UInt8(AF_INET6) {
+-                        var sa6 = addr.pointee
+-                        if let ip6 = sockaddrIPv6(&sa6) {
++                        if let ip6 = sockaddrIPv6At(UnsafeRawPointer(addr), saLen: Int(addr.pointee.sa_len)) {
+                             let cur = ifaceAddressesMap[lowerName] ?? IPAddresses()
+                             ifaceAddressesMap[lowerName] = IPAddresses(v4: cur.v4, v6: cur.v6 + [ip6])
+                         }
+ 
+                         if (flags & IFF_POINTOPOINT) != 0, let dstAddr = e.ifa_dstaddr {
+-                            var dst6 = dstAddr.pointee
+-                            if let dstStr6 = sockaddrIPv6(&dst6) {
++                            if let dstStr6 = sockaddrIPv6At(UnsafeRawPointer(dstAddr), saLen: Int(dstAddr.pointee.sa_len)) {
+                                 let prev = linkLayerDestinationIPMap[lowerName]
+                                 linkLayerDestinationIPMap[lowerName] = IP(v4: prev?.v4, v6: dstStr6)
+                             }
+@@ -691,6 +957,12 @@
+             }
+         }
+         
++        // Raw getifaddrs records are gated by the independent diagnostics
++        // switch, not by `quiet`, so quiet callers still surface the raw
++        // interface details during this diagnostic build.
++        if RawDiagnosticsSwitch.enabled {
++            debugLog(formatRawIfaceDump(rawIfaceOrder: rawIfaceOrder, rawIfaceEntries: rawIfaceEntries, flagsMap: flagsMap))
++        }
+         if !quiet {
+             verboseLog(formatNetInfoList(result))
+             debugLog("[minimuxer] [iface] total: \(result.count)")
+@@ -699,6 +971,87 @@
+     }
+ }
+ 
++// MARK: - Raw dump formatters
++
++private func formatFlags(_ flags: Int32) -> String {
++    var parts: [String] = []
++    if (flags & IFF_UP) != 0 { parts.append("UP") }
++    if (flags & IFF_RUNNING) != 0 { parts.append("RUNNING") }
++    if (flags & IFF_POINTOPOINT) != 0 { parts.append("POINTOPOINT") }
++    if (flags & IFF_LOOPBACK) != 0 { parts.append("LOOPBACK") }
++    return parts.isEmpty ? "0x\(String(flags, radix: 16))" : parts.joined(separator: ",")
++}
++
++private func formatRawMessageDump(_ records: [RawRouteRecord], total: Int, truncated: Int, malformed: Int, slotFailed: Int) -> String {
++    let shownCount = min(records.count, maxRawRoutes)
++    // truncated is counted directly when a message reaches the storage gate
++    // but the record list is already full; malformed header anomalies are a
++    // separate bucket. slotFailed is an independent diagnostic dimension: it
++    // may coincide with saved or with truncated, and is not a subset of either.
++    var lines: [String] = ["[minimuxer] [route] raw message dump (total=\(total) saved=\(records.count) shown=\(shownCount) truncated=\(truncated) malformed=\(malformed) slotFailed=\(slotFailed)):"]
++    let shown = records.prefix(maxRawRoutes)
++    for r in shown {
++        let flagsHex = String(r.flags, radix: 16)
++        let addrsHex = String(r.addrsBitmap, radix: 16)
++        lines.append("  • msglen=\(r.msglen) idx=\(r.index) flags=0x\(flagsHex) addrs=0x\(addrsHex)")
++        for slot in r.slots {
++            lines.append("      • \(slot)")
++        }
++        if let failure = r.failure {
++            lines.append("      ! parse: \(failure)")
++        }
++    }
++    return lines.joined(separator: "\n")
++}
++
++private func formatRawRouteDump(_ entries: [RouteEntry]) -> String {
++    var lines: [String] = ["[minimuxer] [route] raw route dump (count: \(entries.count)):"]
++    let shown = entries.prefix(maxRawRoutes)
++    for e in shown {
++        let dst = e.destinationIPv4 ?? e.destinationIPv6 ?? "nil"
++        let mask = e.destinationIPv4Mask ?? "nil"
++        let gw = e.gatewayIPv4 ?? e.gatewayIPv6 ?? "nil"
++        let ifa = e.interfaceIPv4 ?? e.interfaceIPv6 ?? "nil"
++        lines.append("  • idx=\(e.interfaceIndex) dst=\(dst) mask=\(mask) gw=\(gw) ifa=\(ifa)")
++    }
++    if entries.count > maxRawRoutes {
++        lines.append("  • … \(entries.count - maxRawRoutes) more route(s) truncated")
++    }
++    return lines.joined(separator: "\n")
++}
++
++private func formatRawIfaceDump(rawIfaceOrder: [String], rawIfaceEntries: [String: [RawIfaceLine]], flagsMap: [String: Int32]) -> String {
++    // Tunnel interfaces are prioritized when the interface count is capped;
++    // ordinary interfaces follow. Truncation still reports the dropped count.
++    // Per interface, v4/v6 records are retained ahead of other families so a
++    // critical IPv4 entry is not hidden behind the first 8 link-layer records.
++    let ordered = rawIfaceOrder.sorted { lhs, rhs in
++        let lhsTunnel = isTunnelInterfaceName(lhs)
++        let rhsTunnel = isTunnelInterfaceName(rhs)
++        if lhsTunnel != rhsTunnel { return lhsTunnel }
++        return lhs.localizedCompare(rhs) == .orderedAscending
++    }
++    var lines: [String] = ["[minimuxer] [iface] raw getifaddrs dump (count: \(ordered.count)):"]
++    let shown = ordered.prefix(maxRawInterfaces)
++    for name in shown {
++        let lower = name.lowercased()
++        let idx = if_nametoindex(name)
++        let flags = flagsMap[lower] ?? 0
++        let all = rawIfaceEntries[lower] ?? []
++        let sortedLines = all.sorted { rawLinePriority($0.family) < rawLinePriority($1.family) }
++        let shownLines = sortedLines.prefix(maxRawEntriesPerIface)
++        let truncated = all.count - shownLines.count
++        lines.append("  • name=\(name) idx=\(idx) flags=\(formatFlags(flags)) total=\(all.count) shown=\(shownLines.count) truncated=\(truncated)")
++        for entry in shownLines {
++            lines.append("      • \(entry.text)")
++        }
++    }
++    if ordered.count > maxRawInterfaces {
++        lines.append("  • … \(ordered.count - maxRawInterfaces) more interface(s) truncated")
++    }
++    return lines.joined(separator: "\n")
++}
++
+ // MARK: - Logging Helpers
+ 
+ fileprivate func formatNetInfoList(_ list: Set<NetInfo>) -> String {
