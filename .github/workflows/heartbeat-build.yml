@@ -1,20 +1,21 @@
-name: SideStore Heartbeat Build
+name: SideStore Heartbeat Test IPA (no release)
 
 on:
+  # Test-only manual build. This branch copy strips the Release publish steps.
+  # No push trigger, no tag/PR trigger.
   workflow_dispatch:
-  push:
-    branches: [heartbeat-build]
 
 concurrency:
   group: ${{ github.ref }}
   cancel-in-progress: true
 
+# Test artifact only; no release publish, so no write permission is required.
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build:
-    name: Build heartbeat fix IPA (macOS)
+    name: Build test IPA (macOS, fakesigned, no release)
     runs-on: xcode-27
     timeout-minutes: 60
     steps:
@@ -23,8 +24,9 @@ jobs:
           submodules: recursive
           fetch-depth: 0
 
-      # Mirror build.sh step 3 exactly: init submodules, then apply patches/.
-      # Do not rewrite the heartbeat implementation; patches are applied as-is.
+      # Mirror build.sh / patch step: init submodules to the pinned commits,
+      # then apply patches/ as-is. The heartbeat implementation is not
+      # rewritten here.
       - name: Apply upstream patches
         run: |
           set -euo pipefail
@@ -55,6 +57,7 @@ jobs:
           xcode-version: "27.2"
 
       # Reuse the project's own Makefile targets: archive -> fakesign -> ipa.
+      # No Release step is present in this branch copy.
       - name: Build (make build fakesign ipa)
         run: |
           set -o pipefail
@@ -69,8 +72,6 @@ jobs:
           APP="SideStore.xcarchive/Products/Applications/SideStore.app"
           BIN="$APP/SideStore"
           test -f "$BIN" || { echo "main executable missing"; exit 1; }
-          # grep -a avoids relying on the `strings` tool (it can fail to flush
-          # output on large Mach-Os). Main executable first, then bundle fallback.
           if grep -aq "lockdown heartbeat established" "$BIN"; then
             echo "heartbeat string present in main executable"
           elif grep -rqa "lockdown heartbeat established" "$APP"; then
@@ -86,30 +87,16 @@ jobs:
           echo "--- arch ---"
           lipo -info "$BIN"
 
-      - name: Stage final IPA
-        run: cp SideStore.ipa SideStore-heartbeat-unsigned.ipa
+      - name: Stage test IPA
+        run: cp SideStore.ipa SideStore-heartbeat-test.ipa
 
-      - uses: actions/upload-artifact@v4
+      # Upload only as a Actions artifact. No gh release create/upload, and the
+      # existing formal Release asset is untouched.
+      - name: Upload test IPA and build log
+        uses: actions/upload-artifact@v4
         with:
-          name: SideStore-heartbeat-ipa
+          name: SideStore-heartbeat-test-ipa
           path: |
-            SideStore-heartbeat-unsigned.ipa
+            SideStore-heartbeat-test.ipa
             build/logs/build.log
-
-      # Publish to a Release so the asset can be fetched over github.com
-      # (Actions artifact zip endpoint redirects to a blocked host here).
-      - name: Publish release assets
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          set -euo pipefail
-          cp build/logs/build.log SideStore-heartbeat-build.log
-          gh release delete heartbeat-build -y --repo "$GITHUB_REPOSITORY" || true
-          gh release create heartbeat-build \
-            --repo "$GITHUB_REPOSITORY" \
-            --title "SideStore heartbeat build" \
-            --notes "iOS 16 lockdown heartbeat fix; unsigned, arm64, min iOS 15.0."
-          gh release upload heartbeat-build \
-            SideStore-heartbeat-unsigned.ipa \
-            SideStore-heartbeat-build.log \
-            --repo "$GITHUB_REPOSITORY"
+          retention-days: 7
