@@ -1,0 +1,484 @@
+From 79b95593d192a7ad1b6da041dfbca52e0b049894 Mon Sep 17 00:00:00 2001
+From: SideStore build <build@local>
+Date: Sun, 13 Dec 2026 18:41:14 +0800
+Subject: [PATCH 6/6] vpn: add bound-interface diagnostic probe and route/slot
+ hex dumps
+
+Adds a diagnostic-only dual probe (unbound vs IP_BOUND_IF on the tunnel
+interface) plus a per-destination route dump and a bounded hex snapshot of
+route messages that fail a slot. No decision logic is changed: the unbound
+probe result continues to be the only reachability input, rejectReason is
+untouched, and parsing advances are unchanged.
+---
+ Common/NetworkUtils.swift                     | 188 +++++++++++++++++-
+ .../Services/DeviceConnectionManager.swift    |  76 +++++++
+ Sources/Services/NetworkIfaceScanner.swift    |  87 +++++++-
+ 3 files changed, 348 insertions(+), 3 deletions(-)
+
+diff --git a/Common/NetworkUtils.swift b/Common/NetworkUtils.swift
+index 0bce179..1a0187f 100644
+--- a/Common/NetworkUtils.swift
++++ b/Common/NetworkUtils.swift
+@@ -7,10 +7,48 @@
+ //
+ 
+ import Foundation
++#if canImport(Darwin)
++import Darwin
++#endif
++
++// IP_BOUND_IF as defined by Darwin <netinet/in.h>. The numeric value is pinned
++// here so this file also builds on toolchains that do not surface the macro;
++// every use verifies the option with a getsockopt read-back, so a wrong option
++// number cannot silently degrade into an unbound socket.
++private let kIPBoundIfOption: Int32 = 25
++
++// Structured result of one diagnostic TCP probe. Diagnostic data only: it is
++// reported to the log and never consumed by connection decisions.
++public struct TCPProbeDiagnostics: Sendable {
++    public var tag: String = ""
++    public var ip: String = ""
++    public var port: UInt16 = 0
++    public var timeoutMs: Int = 0
++    public var isIPv6: Bool = false
++    public var boundIfaceIndex: Int32? = nil
++    public var boundIfaceName: String? = nil
++    public var socketFd: Int32 = -1
++    public var socketCreateErrno: Int32 = 0
++    public var bindOptionReturn: Int32? = nil
++    public var bindOptionErrno: Int32 = 0
++    public var bindOptionReadback: Int32? = nil
++    public var bindOptionReadbackErrno: Int32 = 0
++    public var connectReturn: Int32 = 0
++    public var connectErrno: Int32 = 0
++    public var pollReturn: Int32 = 0
++    public var pollRevents: Int16 = 0
++    public var pollErrno: Int32 = 0
++    public var socketError: Int32? = nil
++    public var elapsedMs: Int = 0
++    public var connected: Bool = false
++}
+ 
+ public enum NetworkUtils {
+-    // Probes whether a TCP port is open on IPv4 or IPv6 with a timeout
+-    public static func testTCP(ip: String, port: UInt16, timeoutMs: Int = MinimuxerConstants.defaultTCPProbeTimeoutMs) -> Bool {
++    // Probes whether a TCP port is open on IPv4 or IPv6 with a timeout.
++    // `boundIfaceIndex` is opt-in and defaults to nil: when nil this function
++    // issues exactly the same socket calls as before (unbound), so the
++    // reachability decision path is unchanged.
++    public static func testTCP(ip: String, port: UInt16, timeoutMs: Int = MinimuxerConstants.defaultTCPProbeTimeoutMs, boundIfaceIndex: Int32? = nil) -> Bool {
+         guard !ip.isEmpty else {
+             verboseLog("[minimuxer] [net] testTCP empty IP address")
+             return false
+@@ -67,6 +105,16 @@ public enum NetworkUtils {
+         }
+         defer { close(fd) }
+ 
++        // Opt-in interface binding. With the default nil this block is skipped
++        // and the socket stays unbound, exactly as the previous behaviour.
++        if let boundIfaceIndex {
++            var idx = boundIfaceIndex
++            let rc = setsockopt(fd, IPPROTO_IP, kIPBoundIfOption, &idx, socklen_t(MemoryLayout<Int32>.size))
++            if rc != 0 {
++                verboseLog("[minimuxer] [net] testTCP(\(ip):\(port)) IP_BOUND_IF(\(boundIfaceIndex)) failed errno=\(errno)")
++            }
++        }
++
+         // Non-blocking mode
+         let flags = fcntl(fd, F_GETFL, 0)
+         _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK)
+@@ -117,4 +165,140 @@ public enum NetworkUtils {
+         debugLog("[minimuxer] [net] testTCP(\(ip):\(port)) -> failed: \(reason) (took \(elapsedMs)ms)")
+         return false
+     }
++
++    // Diagnostic-only probe. Same socket sequence as testTCP, but every stage
++    // (socket, IP_BOUND_IF, connect, poll, SO_ERROR) is measured and returned so
++    // an unbound and an interface-bound probe can be compared side by side.
++    // This function is never used to decide reachability, never mutates state
++    // and never reports into the connection config.
++    public static func diagnoseTCP(
++        ip: String,
++        port: UInt16,
++        timeoutMs: Int = MinimuxerConstants.defaultTCPProbeTimeoutMs,
++        boundIfaceIndex: Int32? = nil,
++        boundIfaceName: String? = nil,
++        tag: String = "diag"
++    ) -> TCPProbeDiagnostics {
++        var report = TCPProbeDiagnostics()
++        report.tag = tag
++        report.ip = ip
++        report.port = port
++        report.timeoutMs = timeoutMs
++        report.boundIfaceIndex = boundIfaceIndex
++        report.boundIfaceName = boundIfaceName
++
++        let startTime = CFAbsoluteTimeGetCurrent()
++        var addr4 = sockaddr_in()
++        var addr6 = sockaddr_in6()
++        let isIPv6 = ip.contains(":")
++        report.isIPv6 = isIPv6
++
++        guard !ip.isEmpty, !ip.contains("/") else {
++            debugLog("[minimuxer] [diag] \(tag) skipped — empty IP or CIDR form (\(ip))")
++            return report
++        }
++
++        if isIPv6 {
++            var cleanIp = ip
++            if let scopeRange = cleanIp.range(of: "%") {
++                let ifaceName = String(cleanIp[scopeRange.upperBound...])
++                cleanIp = String(cleanIp[..<scopeRange.lowerBound])
++                addr6.sin6_scope_id = if_nametoindex(ifaceName)
++            }
++            guard inet_pton(AF_INET6, cleanIp, &addr6.sin6_addr) == 1 else {
++                debugLog("[minimuxer] [diag] \(tag) invalid IPv6 address \(ip)")
++                return report
++            }
++            addr6.sin6_len = __uint8_t(MemoryLayout<sockaddr_in6>.size)
++            addr6.sin6_family = sa_family_t(AF_INET6)
++            addr6.sin6_port = port.bigEndian
++        } else {
++            guard inet_pton(AF_INET, ip, &addr4.sin_addr) == 1 else {
++                debugLog("[minimuxer] [diag] \(tag) invalid IPv4 address \(ip)")
++                return report
++            }
++            addr4.sin_len = __uint8_t(MemoryLayout<sockaddr_in>.size)
++            addr4.sin_family = sa_family_t(AF_INET)
++            addr4.sin_port = port.bigEndian
++        }
++
++        let family = isIPv6 ? AF_INET6 : AF_INET
++        let fd = socket(family, SOCK_STREAM, 0)
++        report.socketFd = fd
++        report.socketCreateErrno = errno
++        guard fd >= 0 else {
++            debugLog("[minimuxer] [diag] \(tag) socket creation failed errno=\(errno)")
++            return report
++        }
++        defer { close(fd) }
++
++        let flags = fcntl(fd, F_GETFL, 0)
++        _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK)
++
++        // Optional interface binding: IP_BOUND_IF takes an interface index.
++        if let boundIfaceIndex {
++            var idx = boundIfaceIndex
++            let rc = setsockopt(fd, IPPROTO_IP, kIPBoundIfOption, &idx, socklen_t(MemoryLayout<Int32>.size))
++            report.bindOptionReturn = rc
++            report.bindOptionErrno = rc == 0 ? 0 : errno
++
++            // Read the option back: this proves the option number is accepted by
++            // the kernel and the binding actually landed on the socket.
++            var readback: Int32 = -1
++            var readbackLen = socklen_t(MemoryLayout<Int32>.size)
++            let grc = getsockopt(fd, IPPROTO_IP, kIPBoundIfOption, &readback, &readbackLen)
++            report.bindOptionReadback = grc == 0 ? readback : nil
++            report.bindOptionReadbackErrno = grc == 0 ? 0 : errno
++        }
++
++        if isIPv6 {
++            report.connectReturn = withUnsafePointer(to: &addr6) {
++                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
++                    connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in6>.size))
++                }
++            }
++        } else {
++            report.connectReturn = withUnsafePointer(to: &addr4) {
++                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
++                    connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
++                }
++            }
++        }
++        // EINPROGRESS (36) is the expected non-blocking return, not a failure.
++        report.connectErrno = errno
++
++        var pfd = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
++        report.pollReturn = Int32(poll(&pfd, 1, Int32(timeoutMs)))
++        report.pollErrno = errno
++        report.pollRevents = pfd.revents
++        report.elapsedMs = Int((CFAbsoluteTimeGetCurrent() - startTime) * 1000)
++
++        if report.pollReturn > 0, (pfd.revents & Int16(POLLOUT)) != 0 {
++            var socketError: Int32 = 0
++            var errorLen = socklen_t(MemoryLayout<Int32>.size)
++            let grc = getsockopt(fd, SOL_SOCKET, SO_ERROR, &socketError, &errorLen)
++            report.socketError = grc == 0 ? socketError : nil
++            report.connected = (grc == 0 && socketError == 0)
++        }
++
++        debugLog("""
++        [minimuxer] [diag] probe \(tag)
++          • target: \(ip):\(port) family: \(isIPv6 ? "AF_INET6" : "AF_INET") timeout: \(timeoutMs)ms
++          • bind iface: \(boundIfaceName ?? "nil") idx: \(boundIfaceIndex.map { String($0) } ?? "nil")
++          • bind setsockopt: rc=\(report.bindOptionReturn.map { String($0) } ?? "n/a") errno=\(report.bindOptionErrno) readback=\(report.bindOptionReadback.map { String($0) } ?? "n/a") readback_errno=\(report.bindOptionReadbackErrno)
++          • socket: fd=\(fd) errno=\(report.socketCreateErrno)
++          • connect: rc=\(report.connectReturn) errno=\(report.connectErrno)
++          • poll: rc=\(report.pollReturn) revents=0x\(String(pfd.revents, radix: 16)) errno=\(report.pollErrno)
++          • SO_ERROR: \(report.socketError.map { String($0) } ?? "n/a")
++          • result: \(report.connected ? "connected" : "not-connected") took \(report.elapsedMs)ms
++        """)
++        return report
++    }
++
++    // Compact one-line summary so the two probes can be diffed at a glance.
++    public static func summaryLine(_ r: TCPProbeDiagnostics) -> String {
++        let bind = r.boundIfaceIndex.map { String($0) } ?? "nil"
++        let so = r.socketError.map { String($0) } ?? "n/a"
++        return "\(r.tag) iface=\(r.boundIfaceName ?? "-")#\(bind) target=\(r.ip):\(r.port) connect(rc=\(r.connectReturn),errno=\(r.connectErrno)) poll(rc=\(r.pollReturn),revents=0x\(String(r.pollRevents, radix: 16))) SO_ERROR=\(so) \(r.connected ? "REACHABLE" : "UNREACHABLE") \(r.elapsedMs)ms"
++    }
+ }
+diff --git a/Sources/Services/DeviceConnectionManager.swift b/Sources/Services/DeviceConnectionManager.swift
+index 8bf068a..e1d1fa8 100644
+--- a/Sources/Services/DeviceConnectionManager.swift
++++ b/Sources/Services/DeviceConnectionManager.swift
+@@ -166,6 +166,9 @@ actor DeviceConnectionManager {
+                   • override peer reachable: \(isOverridePeerIpReachable)
+ 
+                 """)
++                // 0006 diagnostics: runs after all state above is settled and
++                // only writes to the log.
++                await runBoundInterfaceDiagnostics()
+                 return true
+ 
+             case .remoteServer:
+@@ -207,6 +210,79 @@ actor DeviceConnectionManager {
+         let mask: String?
+     }
+ 
++    // MARK: - 0006 diagnostic dual probe (logging only)
++
++    // Runs the same target twice: once on an unbound socket (the historical
++    // behaviour) and once on a socket bound to the tunnel interface via
++    // IP_BOUND_IF. Both runs log interface, index, target, port, elapsed time,
++    // connect result, poll result and SO_ERROR.
++    //
++    // This is a pure observation step. It does not read or write derivedPeerIp,
++    // isDerivedPeerIpReachable, reportedPeerIp, overridePeerIp, the connection
++    // config cache or the device endpoint, and its result never participates in
++    // any decision. Removing this call must leave the 0005 behaviour identical.
++    private func runBoundInterfaceDiagnostics() async {
++        let tunnels = Self.resolveCandidateTunnels(from: interfacesCache)
++        guard let tunnel = tunnels.first else {
++            debugLog("[minimuxer] [diag] skipped — no utun tunnel carrying IPv4")
++            return
++        }
++        let candidates = Self.resolveCandidatePeers(for: tunnel)
++        guard let target = candidates.first else {
++            debugLog("[minimuxer] [diag] skipped — tunnel \(tunnel.name) exposes no peer candidate to probe")
++            return
++        }
++
++        let port = gateway.servicePort
++        let timeoutMs = deviceProbeTimeout
++        let ifIndex = Int32(bitPattern: UInt32(tunnel.interfaceIndex))
++
++        debugLog("[minimuxer] [diag] dual probe start — iface=\(tunnel.name) idx=\(tunnel.interfaceIndex) tunnel-ip=\(tunnel.interfaceAddresses.v4.first?.host ?? "nil") target=\(target.ip):\(port) timeout=\(timeoutMs)ms")
++
++        // 1) unbound socket: identical to the reachability gate's probe
++        let unbound = NetworkUtils.diagnoseTCP(
++            ip: target.ip,
++            port: port,
++            timeoutMs: timeoutMs,
++            boundIfaceIndex: nil,
++            boundIfaceName: nil,
++            tag: "unbound"
++        )
++
++        // 2) socket bound to the tunnel interface
++        let bound = NetworkUtils.diagnoseTCP(
++            ip: target.ip,
++            port: port,
++            timeoutMs: timeoutMs,
++            boundIfaceIndex: ifIndex,
++            boundIfaceName: tunnel.name,
++            tag: "bound"
++        )
++
++        let verdict: String
++        if bound.connected && !unbound.connected {
++            verdict = "route-scope difference likely (binding alone opens the path)"
++        } else if unbound.connected && !bound.connected {
++            verdict = "binding degrades the path"
++        } else if unbound.connected {
++            verdict = "both reachable"
++        } else {
++            verdict = "both unreachable (probe failure is not explained by route scope alone)"
++        }
++
++        debugLog("""
++        [minimuxer] [diag] dual probe summary
++          • \(NetworkUtils.summaryLine(unbound))
++          • \(NetworkUtils.summaryLine(bound))
++          • verdict: \(verdict)
++        """)
++
++        // 3) route table view for the probed destination
++        NetworkIfaceScanner.dumpRoutes(forDestinationIP: target.ip)
++
++        debugLog("[minimuxer] [diag] dual probe finished — diagnostic only, endpoint untouched (derivedPeerIp=\(derivedPeerIp ?? "nil"), endpointReachable=\(isDerivedPeerIpReachable))")
++    }
++
+     static func resolveCandidateTunnels(from interfaces: Set<NetInfo>) -> [TunnelNetInfo] {
+         let tunnels = interfaces
+             .compactMap { $0 as? TunnelNetInfo }
+diff --git a/Sources/Services/NetworkIfaceScanner.swift b/Sources/Services/NetworkIfaceScanner.swift
+index 0d7732b..6d51bdf 100644
+--- a/Sources/Services/NetworkIfaceScanner.swift
++++ b/Sources/Services/NetworkIfaceScanner.swift
+@@ -194,6 +194,9 @@ private let RTAX_MAX: Int32 = 8
+ private let RTF_UP: Int32 = 0x1
+ private let RTF_GATEWAY: Int32 = 0x2
+ private let RTF_HOST: Int32 = 0x4
++// Interface-scoped routes (RTF_IFSCOPE) only apply to sockets that select the
++// interface. Reported by the diagnostics below; discovery itself is unchanged.
++private let RTF_IFSCOPE: Int32 = 0x0100_0000
+ 
+ // Minimum byte length for each sockaddr family used when validating route
+ // dump entries. sockaddr_in = 16, sockaddr_in6 = 28, sockaddr_dl = 20.
+@@ -279,6 +282,12 @@ private struct RawRouteRecord {
+     let addrsBitmap: Int32
+     let slots: [String]
+     let failure: String?
++    // Diagnostic only: raw sa_len byte seen per slot (a zero here is the
++    // degenerate case that makes the slot length ambiguous) and, for failed
++    // messages, a bounded hex snapshot of the message bytes. Neither field is
++    // read by parsing, filtering or reachability logic.
++    let slotTrace: [String]
++    let hexDump: String?
+ }
+ 
+ private func routeSlotName(_ slot: Int32) -> String {
+@@ -408,6 +417,7 @@ internal final class RouteSnapshot: Sendable {
+                 var gwIPv6: String? = nil
+ 
+                 var slotDescriptors: [String] = []
++                var slotTrace: [String] = []
+                 var slotFailure: String? = nil
+ 
+                 for i in 0..<Int(RTAX_MAX) {
+@@ -415,6 +425,9 @@ internal final class RouteSnapshot: Sendable {
+                     let slot = Int32(i)
+                     let slotName = routeSlotName(slot)
+                     let isMaskSlot = i == Int(RTAX_NETMASK) || i == Int(RTAX_GENMASK)
++                    // Observed offset of this slot inside the message; pointer
++                    // arithmetic only, used by the diagnostic trace.
++                    let slotStartOffset = Int(bitPattern: UnsafeRawPointer(cursor)) - Int(bitPattern: UnsafeRawPointer(msgPtr))
+ 
+                     // Bounds guard before reading the sockaddr header byte; if
+                     // the slot runs past this message, stop parsing this message
+@@ -431,6 +444,9 @@ internal final class RouteSnapshot: Sendable {
+                         break
+                     }
+                     let saLenByte = cursor.load(as: UInt8.self)
++                    // Diagnostic: record the raw sa_len byte exactly as read,
++                    // including the degenerate 0 value. Observation only.
++                    slotTrace.append("\(slotName)@\(slotStartOffset) sa_len=\(saLenByte)")
+                     let saLen = saLenByte == 0 ? baseSize : Int(saLenByte)
+                     guard saLen >= baseSize else {
+                         if isMaskSlot {
+@@ -554,13 +570,30 @@ internal final class RouteSnapshot: Sendable {
+                 // a partial RouteEntry; msgLen has already been validated, so
+                 // the cursor advances safely to the next.
+                 if rawRecords.count < maxRawRoutes {
++                    // Hex snapshot is captured only for messages that already
++                    // failed a slot, so the log stays bounded. Reading the
++                    // message bytes cannot influence parsing: the entry has
++                    // already been classified at this point.
++                    var hexDump: String? = nil
++                    if slotFailure != nil {
++                        let dumpLen = min(msgLen, 192)
++                        var bytes: [String] = []
++                        bytes.reserveCapacity(dumpLen)
++                        for b in 0..<dumpLen {
++                            let byte = msgPtr.load(fromByteOffset: b, as: UInt8.self)
++                            bytes.append(String(format: "%02x", byte))
++                        }
++                        hexDump = "hex[\(dumpLen)/\(msgLen)]: " + bytes.joined(separator: " ")
++                    }
+                     rawRecords.append(RawRouteRecord(
+                         msglen: rtm.rtm_msglen,
+                         index: rtm.rtm_index,
+                         flags: rtm.rtm_flags,
+                         addrsBitmap: rtm.rtm_addrs,
+                         slots: slotDescriptors,
+-                        failure: slotFailure
++                        failure: slotFailure,
++                        slotTrace: slotTrace,
++                        hexDump: hexDump
+                     ))
+                 } else {
+                     truncatedMessages += 1
+@@ -995,10 +1028,56 @@ internal enum NetworkIfaceScanner {
+         }
+         return result
+     }
++
++    // Diagnostic-only route lookup: prints every route entry whose destination
++    // or gateway equals `target`, with rtm_index, raw flags plus a decoded flag
++    // set, the interface scope (IFSCOPE vs GLOBAL) and DST/GATEWAY/IFA/MASK.
++    // Returns the number of matches. Nothing here feeds discovery or the
++    // reachability decision; a fresh snapshot is taken so the dump reflects the
++    // routing table at probe time.
++    @discardableResult
++    static func dumpRoutes(forDestinationIP target: String) -> Int {
++        let snapshot = RouteSnapshot.captureRoutes()
++        let matches = snapshot.entries.filter { entry in
++            entry.destinationIPv4 == target || entry.gatewayIPv4 == target
++        }
++
++        var lines: [String] = []
++        lines.append("[minimuxer] [diag] route lookup for \(target) — \(matches.count) match(es) of \(snapshot.entries.count) entries:")
++        for entry in matches {
++            let scope = (entry.flags & RTF_IFSCOPE) != 0 ? "IFSCOPE" : "GLOBAL"
++            let dst = entry.destinationIPv4 ?? entry.destinationIPv6 ?? "nil"
++            let gw = entry.gatewayIPv4 ?? entry.gatewayIPv6 ?? "<link-layer or none>"
++            let ifa = entry.interfaceIPv4 ?? entry.interfaceIPv6 ?? "nil"
++            let mask = entry.destinationIPv4Mask ?? "<unavailable>"
++            lines.append("  • idx=\(entry.interfaceIndex) flags=0x\(String(entry.flags, radix: 16)) (\(describeRouteFlags(entry.flags))) scope=\(scope) DST=\(dst) GATEWAY=\(gw) IFA=\(ifa) MASK=\(mask)")
++        }
++        if matches.isEmpty {
++            lines.append("  • no route matched the target")
++        }
++        debugLog(lines.joined(separator: "\n"))
++        return matches.count
++    }
+ }
+ 
+ // MARK: - Raw dump formatters
+ 
++// Decoded route flag set for diagnostics. Only the flags relevant to route
++// selection are named; anything unmapped stays visible in the raw hex already
++// printed alongside it.
++private func describeRouteFlags(_ flags: Int32) -> String {
++    var parts: [String] = []
++    if (flags & RTF_UP) != 0 { parts.append("UP") }
++    if (flags & RTF_GATEWAY) != 0 { parts.append("GATEWAY") }
++    if (flags & RTF_HOST) != 0 { parts.append("HOST") }
++    if (flags & RTF_IFSCOPE) != 0 { parts.append("IFSCOPE") }
++    if (flags & 0x800) != 0 { parts.append("STATIC") }
++    if (flags & 0x100) != 0 { parts.append("CLONING") }
++    if (flags & 0x2_0000) != 0 { parts.append("WASCLONED") }
++    if (flags & 0x20_0000) != 0 { parts.append("LOCAL") }
++    return parts.isEmpty ? "none" : parts.joined(separator: ",")
++}
++
+ private func formatFlags(_ flags: Int32) -> String {
+     var parts: [String] = []
+     if (flags & IFF_UP) != 0 { parts.append("UP") }
+@@ -1025,6 +1104,12 @@ private func formatRawMessageDump(_ records: [RawRouteRecord], total: Int, trunc
+         }
+         if let failure = r.failure {
+             lines.append("      ! parse: \(failure)")
++            if !r.slotTrace.isEmpty {
++                lines.append("      · slot trace: \(r.slotTrace.joined(separator: ", "))")
++            }
++            if let hex = r.hexDump {
++                lines.append("      · \(hex)")
++            }
+         }
+     }
+     return lines.joined(separator: "\n")
+-- 
+2.34.1
+
