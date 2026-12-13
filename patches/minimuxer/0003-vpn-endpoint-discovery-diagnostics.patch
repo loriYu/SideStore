@@ -1,0 +1,164 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: SideStore build
+Date: Sun, 13 Dec 2026 13:20:00 +0800
+Subject: [PATCH 3/3] vpn: retain discovered utun and report endpoint discovery diagnostics
+
+Do not drop a discovered LocalDevVPN utun just because no peer answered on
+the service port yet; keep the interface in the report so its real host,
+mask, link-layer destination and route destinations are visible. Relax the
+utun filter so a link-local IPv6 address no longer hides the tunnel. Reject
+subnet network base and broadcast candidates, and surface the TCP probe
+failure errno (refused / unreachable / timeout) at debug level so route-up
+vs service-down can be distinguished.
+
+No change to pairing, Anisette, backend selection or the heartbeat protocol.
+
+---
+diff --git a/Common/NetworkUtils.swift b/Common/NetworkUtils.swift
+index 8837dc6..29cdf8b 100644
+--- a/Common/NetworkUtils.swift
++++ b/Common/NetworkUtils.swift
+@@ -92,17 +92,30 @@ public enum NetworkUtils {
+         let hasOutput = (pfd.revents & Int16(POLLOUT)) != 0
+         let hasError = (pfd.revents & (Int16(POLLERR) | Int16(POLLHUP) | Int16(POLLNVAL))) != 0
+ 
+-        if result > 0 && hasOutput && !hasError {
++        if result > 0 && hasOutput {
+             var socketError: Int32 = 0
+             var errorLen = socklen_t(MemoryLayout<Int32>.size)
+             getsockopt(fd, SOL_SOCKET, SO_ERROR, &socketError, &errorLen)
+-            let isSuccess = socketError == 0
+-            verboseLog("[minimuxer] [net] testTCP(\(ip):\(port)) -> \(isSuccess ? "connected" : "socket error \(socketError)") (took \(elapsedMs)ms)")
+-            return isSuccess
++            if socketError == 0 {
++                verboseLog("[minimuxer] [net] testTCP(\(ip):\(port)) -> connected (took \(elapsedMs)ms)")
++                return true
++            }
++            // 61 = ECONNREFUSED: the peer is routable through the tunnel, but
++            // nothing is listening on that service port yet. Report the code so
++            // "route up / service down" can be told apart from an unreachable peer.
++            let kind: String
++            switch socketError {
++            case 61: kind = "refused (peer routable, service port not listening)"
++            case 65, 64, 113: kind = "unreachable"
++            case 60: kind = "timed out"
++            default: kind = "socket error"
++            }
++            debugLog("[minimuxer] [net] testTCP(\(ip):\(port)) -> failed: \(kind) [errno=\(socketError)] (took \(elapsedMs)ms)")
++            return false
+         }
+ 
+         let reason = result == 0 ? "timed out (\(timeoutMs)ms)" : "poll error (result=\(result), revents=0x\(String(pfd.revents, radix: 16)))"
+-        verboseLog("[minimuxer] [net] testTCP(\(ip):\(port)) -> failed: \(reason) (took \(elapsedMs)ms)")
++        debugLog("[minimuxer] [net] testTCP(\(ip):\(port)) -> failed: \(reason) (took \(elapsedMs)ms)")
+         return false
+     }
+ }
+diff --git a/Sources/Services/DeviceConnectionManager.swift b/Sources/Services/DeviceConnectionManager.swift
+index 01b6e27..393e8a6 100644
+--- a/Sources/Services/DeviceConnectionManager.swift
++++ b/Sources/Services/DeviceConnectionManager.swift
+@@ -149,18 +149,22 @@ actor DeviceConnectionManager {
+                 // clear auto discovered reachability state
+                 connectionConfigCache?.setRemoteReachable(false)
+             
++                let linkDest = vpnIface?.linkLayerDestinationIP?.v4?.host ?? "nil"
++                let routeDestinations = vpnIface?.destinationRoutes.compactMap { $0.destinationIPv4 ?? $0.destinationIPv6 }.joined(separator: ", ") ?? "nil"
+                 debugLog("""
+                 [minimuxer] [iface] refresh - rescan routes
+                   • mode: .\(connectionMode)
+                   • local iface count: \(interfacesCache.count)
+                   • probable-vpn host: \(vpnIface?.interfaceAddresses.v4.first?.host ?? "nil")
+                   • probable-vpn mask: \(vpnIface?.interfaceAddresses.v4.first?.mask ?? "nil")
++                  • probable-vpn link-layer destination: \(linkDest)
++                  • probable-vpn route destinations: \(routeDestinations)
+                   • probable-vpn destination gateway IP: \(reportedPeerIp ?? "nil")
+                   • probable-vpn derived peer IP: \(derivedPeerIp ?? "nil")
+                   • probable-vpn derived peer mask: \(derivedPeerSubnetMask ?? "nil")
+                   • override peer IP: \(overridePeerIp ?? "nil")
+                   • override peer reachable: \(isOverridePeerIpReachable)
+-                
++
+                 """)
+                 return true
+ 
+@@ -206,9 +210,12 @@ actor DeviceConnectionManager {
+     static func resolveCandidateTunnels(from interfaces: Set<NetInfo>) -> [TunnelNetInfo] {
+         interfaces
+             .compactMap { $0 as? TunnelNetInfo }
+-            .filter { 
+-                $0.tunnelType == .utun && 
+-                !$0.interfaceAddresses.v4.isEmpty && $0.interfaceAddresses.v6.isEmpty 
++            // A utun may also carry a link-local IPv6 address; it must not be
++            // excluded just because v6 is present. IPv4 is still required so a
++            // v6-only tunnel cannot be picked as a local VPN peer.
++            .filter {
++                $0.tunnelType == .utun &&
++                !$0.interfaceAddresses.v4.isEmpty
+             }
+             .sorted { $0.name < $1.name }
+     }
+@@ -220,7 +227,7 @@ actor DeviceConnectionManager {
+     private func resolveLocalVPNTunnel(from interfaces: Set<NetInfo>) async -> (tunnel: TunnelNetInfo?, candidatePeer: CandidatePeer?, isReachable: Bool) {
+         // pick all candidate peer ips
+         let candidates = Self.resolveCandidatePeers(from: interfaces)
+-        guard !candidates.isEmpty else { return (nil, nil, false) }
++        guard let firstCandidate = candidates.first else { return (nil, nil, false) }
+ 
+         // parallelized tcp service port probing on all candidate ips
+         let resolved = await withTaskGroup(of: CandidatePeer?.self, returning: CandidatePeer?.self) { group in
+@@ -238,10 +245,25 @@ actor DeviceConnectionManager {
+             return (resolved.tunnel, resolved, true)
+         }
+ 
+-        return (nil, nil, false)
++        // No peer answered on the service port yet. Keep the discovered tunnel
++        // so the diagnostics report its real addresses/routes instead of
++        // dropping the interface and reporting nil everywhere. The endpoint
++        // stays unattached until a candidate becomes reachable.
++        return (firstCandidate.tunnel, nil, false)
++    }
++
++    private static func parseIPv4(_ ip: String) -> UInt32? {
++        let octets = ip.split(separator: ".")
++        guard octets.count == 4 else { return nil }
++        var value: UInt32 = 0
++        for octet in octets {
++            guard let n = UInt32(octet), n <= 255 else { return nil }
++            value = (value << 8) | n
++        }
++        return value
+     }
+ 
+-    private static func isValidCandidatePeer(_ ip: String, for tunnel: TunnelNetInfo) -> Bool {
++    private static func isValidCandidatePeer(_ ip: String, mask: String?, for tunnel: TunnelNetInfo) -> Bool {
+         guard !ip.isEmpty,
+                ip != "0.0.0.0",             // reject catch all  addr (not unicast connectable)
+                ip != "default",             // reject default    addr (not unicast connectable)
+@@ -252,6 +274,17 @@ actor DeviceConnectionManager {
+         {
+             return false
+         }
++
++        // Reject subnet network base and broadcast addresses derived from the route mask.
++        if let raw = parseIPv4(ip),
++           let maskRaw = mask.flatMap(parseIPv4) {
++            let networkBase = raw & maskRaw
++            let broadcast = networkBase | ~maskRaw
++            if raw == networkBase || raw == broadcast {
++                return false
++            }
++        }
++
+         // Reject self-addresses
+         let isSelf = tunnel.interfaceAddresses.v4.contains { $0.host == ip }
+         return !isSelf
+@@ -262,7 +295,7 @@ actor DeviceConnectionManager {
+         var seen = Set<String>()
+ 
+         func addCandidate(_ ip: String?, mask: String?) {
+-            guard let ip = ip, isValidCandidatePeer(ip, for: tunnel), !seen.contains(ip) else { return }
++            guard let ip = ip, isValidCandidatePeer(ip, mask: mask, for: tunnel), !seen.contains(ip) else { return }
+             seen.insert(ip)
+             let candidate = CandidatePeer(tunnel: tunnel, ip: ip, mask: mask)
+             candidates.append(candidate)
