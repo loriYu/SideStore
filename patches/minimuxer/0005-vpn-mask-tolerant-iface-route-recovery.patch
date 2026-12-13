@@ -1,0 +1,212 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: SideStore build
+Date: Sun, 13 Dec 2026 17:05:00 +0800
+Subject: [PATCH 5/5] vpn: tolerate missing/short mask in iface and route records
+
+Two real-device failures on iPhone 8 (iOS 16.7.16) are fixed by keeping the
+host / destination information when the netmask sockaddr is short or absent,
+instead of dropping the whole record. No fabricated mask is emitted for an
+unknown mask.
+
+Interface records (getifaddrs):
+- IPv4Info.mask / maskRaw are now optional. The host address is retained as
+  long as ifa_addr parses; ifa_netmask is nil, reports a short sa_len, or a
+  non-AF_INET family, the mask is represented by nil rather than a /32
+  guess. networkBase / broadcast are optional and only compute when a real
+  maskRaw exists.
+- Descriptions render an unknown mask as "unknown".
+- isSubnetRoute filters out real /32 masks (maskRaw == 0xFFFFFFFF) and
+  compacts away entries with no networkBase; nil masks do not produce a
+  bogus subnet base.
+
+Route records (NET_RT_DUMP):
+- RTAX_NETMASK / RTAX_GENMASK slots with a short or invalid sockaddr are a
+  non-fatal missing mask: a diagnostic descriptor is recorded and the cursor
+  advances by the aligned reported length (capped at the validated message
+  limit), then parsing continues. The already-parsed DST / GATEWAY / IFA
+  fields are retained; the entry is no longer discarded on a bad mask slot.
+- The old RTF_HOST /32 synthesis is removed: a host route without a
+  parseable mask keeps mask nil. Gateway and point-to-point link-layer
+  peers still carry an explicit real /32 as before.
+- destinationIPs no longer backfills a missing route mask with 0xFFFFFFFF;
+  the optional mask is passed through to IPv4Info.
+
+Mask consumption safety (audited, unchanged behaviour for legal masks):
+- rejectReason derives network base / broadcast only when the mask parses;
+  a nil or unparseable mask skips those subnet checks instead of guessing.
+- Tunnel/peer subnet mask setters take String?, so an unknown mask passes
+  through transparently.
+- IPv4 mask parsing remains family-gated at the call site; AF_INET6 masks
+  are not read as IPv4 masks, and sockaddrNetmaskIPv4 keeps its defensive
+  saLen >= minSockaddrInet guard.
+
+Peer rejectReason filtering, the TCP 62078 reachability gate, tunnel
+selection, override handling, RouteEntry other fields and generation rules,
+pairing, Anisette, Apple ID, backend selection, heartbeat and handshake are
+unchanged. Existing 0003 errno diagnostics are retained.
+diff --git a/Sources/Services/NetworkIfaceScanner.swift b/Sources/Services/NetworkIfaceScanner.swift
+--- a/Sources/Services/NetworkIfaceScanner.swift
++++ b/Sources/Services/NetworkIfaceScanner.swift
+@@ -101,36 +101,45 @@ private func describeSockaddr(_ saPtr: UnsafeMutablePointer<sockaddr>?) -> Strin
+ 
+ internal struct IPv4Info: Hashable, Sendable {
+     let host: String
+-    let mask: String
+-    
++    // The mask is optional: on point-to-point interfaces and some iOS builds
++    // the netmask sockaddr reports a short sa_len or is absent. The host
++    // address is kept even when the mask cannot be parsed; an unknown mask is
++    // represented by nil rather than a fabricated /32 value.
++    let mask: String?
++
+     fileprivate let hostRaw: UInt32
+-    fileprivate let maskRaw: UInt32
++    fileprivate let maskRaw: UInt32?
+ 
+     init?(ifa: ifaddrs) {
+         guard
+             let addrPtr = ifa.ifa_addr,
+-            let maskPtr = ifa.ifa_netmask,
+             let hostRaw = sockaddrIPv4At(UnsafeRawPointer(addrPtr), saLen: Int(addrPtr.pointee.sa_len)),
+-            let maskRaw = sockaddrIPv4At(UnsafeRawPointer(maskPtr), saLen: Int(maskPtr.pointee.sa_len)),
+-            let hostStr = ipv4String(hostRaw),
+-            let maskStr = ipv4String(maskRaw)
++            let hostStr = ipv4String(hostRaw)
+         else { return nil }
+ 
++        let maskRaw: UInt32?
++        if let maskPtr = ifa.ifa_netmask {
++            maskRaw = sockaddrIPv4At(UnsafeRawPointer(maskPtr), saLen: Int(maskPtr.pointee.sa_len))
++        } else {
++            maskRaw = nil
++        }
++        let maskStr = maskRaw.flatMap { ipv4String($0) }
++
+         self.hostRaw = hostRaw
+         self.maskRaw = maskRaw
+         self.host = hostStr
+         self.mask = maskStr
+     }
+ 
+-    init(host: String, mask: String, hostRaw: UInt32, maskRaw: UInt32) {
++    init(host: String, mask: String?, hostRaw: UInt32, maskRaw: UInt32?) {
+         self.host = host
+         self.mask = mask
+         self.hostRaw = hostRaw
+         self.maskRaw = maskRaw
+     }
+ 
+-    var networkBase: UInt32 { hostRaw & maskRaw }
+-    var broadcast: UInt32 { networkBase | ~maskRaw }
++    var networkBase: UInt32? { maskRaw.map { hostRaw & $0 } }
++    var broadcast: UInt32? { maskRaw.map { (hostRaw & $0) | ~$0 } }
+ }
+ 
+ internal struct IP: Hashable, Sendable, CustomStringConvertible {
+@@ -144,7 +153,7 @@ internal struct IP: Hashable, Sendable, CustomStringConvertible {
+ 
+     var description: String {
+         var parts: [String] = []
+-        if let v4 = v4 { parts.append("ipv4: \(v4.host) mask: \(v4.mask)") }
++        if let v4 = v4 { parts.append("ipv4: \(v4.host) mask: \(v4.mask ?? "unknown")") }
+         if let v6 = v6 { parts.append("ipv6: \(v6)") }
+         return parts.joined(separator: " | ")
+     }
+@@ -405,6 +414,7 @@ internal final class RouteSnapshot: Sendable {
+                     guard (rtm.rtm_addrs & (1 << i)) != 0 else { continue }
+                     let slot = Int32(i)
+                     let slotName = routeSlotName(slot)
++                    let isMaskSlot = i == Int(RTAX_NETMASK) || i == Int(RTAX_GENMASK)
+ 
+                     // Bounds guard before reading the sockaddr header byte; if
+                     // the slot runs past this message, stop parsing this message
+@@ -423,6 +433,18 @@ internal final class RouteSnapshot: Sendable {
+                     let saLenByte = cursor.load(as: UInt8.self)
+                     let saLen = saLenByte == 0 ? baseSize : Int(saLenByte)
+                     guard saLen >= baseSize else {
++                        if isMaskSlot {
++                            // Non-fatal: a mask sockaddr can be truncated/short
++                            // on this iOS build. Keep the already-parsed
++                            // DST/GATEWAY/IFA and record the mask as unavailable
++                            // instead of dropping the whole route entry. The
++                            // advance stays within the validated message limit.
++                            let shortFam = cursor.load(fromByteOffset: 1, as: UInt8.self)
++                            let maskAdvance = min(roundUp(saLen), readLimit - cursor)
++                            slotDescriptors.append("\(slotName) \(familyLabel(shortFam))(\(shortFam)) len=\(saLen) result=<mask unavailable, short sockaddr>")
++                            cursor = cursor.advanced(by: maskAdvance)
++                            continue
++                        }
+                         slotFailure = "\(slotName): saLen \(saLen) below sockaddr base (\(baseSize))"
+                         break
+                     }
+@@ -448,6 +470,11 @@ internal final class RouteSnapshot: Sendable {
+                         minStruct = baseSize
+                     }
+                     guard saLen >= minStruct else {
++                        if isMaskSlot {
++                            slotDescriptors.append("\(slotName) \(familyLabel(fam))(\(fam)) len=\(saLen) result=<mask unavailable, length invalid>")
++                            cursor = cursor.advanced(by: alignedLen)
++                            continue
++                        }
+                         slotFailure = "\(slotName): \(familyLabel(fam))(\(fam)) saLen \(saLen) < required \(minStruct)"
+                         slotDescriptors.append("\(slotName) \(familyLabel(fam))(\(fam)) len=\(saLen) result=<length invalid>")
+                         break
+@@ -540,11 +567,8 @@ internal final class RouteSnapshot: Sendable {
+                 }
+ 
+                 if slotFailure == nil {
+-                    if (rtm.rtm_flags & RTF_HOST) != 0 && destIPv4MaskRaw == nil {
+-                        destIPv4MaskRaw = 0xFFFFFFFF
+-                        destIPv4Mask = "255.255.255.255"
+-                    }
+-
++                    // A host route without a parseable mask keeps mask nil: the
++                    // missing mask is not fabricated into a /32 value here.
+                     entries.append(RouteEntry(
+                         destinationIPv4: destIPv4,
+                         destinationIPv4Raw: destIPv4Raw,
+@@ -587,7 +611,7 @@ internal struct IPAddresses: Hashable, Sendable, CustomStringConvertible {
+     var description: String {
+         var parts: [String] = []
+         for item in v4 {
+-            parts.append("ipv4: \(item.host) mask: \(item.mask)")
++            parts.append("ipv4: \(item.host) mask: \(item.mask ?? "unknown")")
+         }
+         for item in v6 {
+             parts.append("ipv6: \(item)")
+@@ -626,7 +650,7 @@ internal class NetInfo: Hashable, CustomStringConvertible, @unchecked Sendable {
+     }
+ 
+     static func isSubnetRoute(_ entry: RouteEntry, for addresses: IPAddresses) -> Bool {
+-        let localV4Bases = Set(addresses.v4.filter { $0.mask != "255.255.255.255" }.map { $0.networkBase })
++        let localV4Bases = Set(addresses.v4.filter { $0.maskRaw != 0xFFFFFFFF }.compactMap { $0.networkBase })
+         if let rawV4 = entry.destinationIPv4Raw {
+             return localV4Bases.contains(rawV4)
+         }
+@@ -743,9 +767,9 @@ internal final class TunnelNetInfo: NetInfo, @unchecked Sendable {
+             let v4 = route.destinationIPv4.map {
+                 IPv4Info(
+                     host: $0,
+-                    mask: route.destinationIPv4Mask ?? "255.255.255.255",
++                    mask: route.destinationIPv4Mask,
+                     hostRaw: route.destinationIPv4Raw ?? 0,
+-                    maskRaw: route.destinationIPv4MaskRaw ?? 0xFFFFFFFF
++                    maskRaw: route.destinationIPv4MaskRaw
+                 )
+             }
+             return IP(v4: v4, v6: route.destinationIPv6)
+@@ -898,10 +922,12 @@ internal enum NetworkIfaceScanner {
+                         } else if rawIfaceEntries[lowerName] != nil {
+                             // v4 entry present but IPv4Info could not be built:
+                             // attach the reason to this same raw record instead of
+-                            // adding a second record, so total stays the real entry count.
++                            // adding a second record, so total stays the real entry
++                            // count. A missing/short netmask no longer fails this
++                            // constructor; only an unparseable host address does.
+                             var lines = rawIfaceEntries[lowerName] ?? []
+                             if !lines.isEmpty {
+-                                lines[lines.count - 1].text += " | v4 parse failed: addr/netmask missing or family mismatch"
++                                lines[lines.count - 1].text += " | v4 parse failed: address missing or family mismatch"
+                             }
+                             rawIfaceEntries[lowerName] = lines
+                         }
