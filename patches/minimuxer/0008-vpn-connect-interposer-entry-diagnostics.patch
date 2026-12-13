@@ -1,0 +1,254 @@
+From c4126655175260e19029ada743660f779d88960e Mon Sep 17 00:00:00 2001
+From: SideStore build <build@local>
+Date: Sun, 13 Dec 2026 20:42:14 +0800
+Subject: [PATCH 8/8] diag: count connect() interposer entries and dump interposer
+ state
+
+0007 scoped the peer to the tunnel but the 0008 review of the device log
+showed no [bind] line at all. Two very different causes look identical
+from the outside: the interposer is never called (dyld did not apply
+__interpose), or it is called but never matches. This change separates
+them without touching the connection path.
+
+- cgb_connect increments cgb_enter before anything else, matched or not
+- the first 32 non-matching calls log family, sockaddr length, target
+  ip:port, the armed want_ip and the ifindex, with a reason tag
+- cgb_dump_state() prints &cgb_connect, &connect, dlsym(RTLD_DEFAULT),
+  dlsym(RTLD_NEXT) and the resolved original; the address equality is
+  reported but explicitly not treated as proof
+- cgb_enter_count() / cgb_miss_count() exported so Swift can read them
+- armed logs one state dump, every refresh logs enter/miss/bound/fail
+- pthread_once, packed atomic target, errno save/restore unchanged
+---
+ DeviceGateway/connectbinding/ConnectBinding.c | 133 +++++++++++++++++-
+ .../connectbinding/include/ConnectBinding.h   |  14 ++
+ .../Services/DeviceConnectionManager.swift    |  12 ++
+ 3 files changed, 157 insertions(+), 2 deletions(-)
+
+diff --git a/DeviceGateway/connectbinding/ConnectBinding.c b/DeviceGateway/connectbinding/ConnectBinding.c
+index 2de52fc..3a2384a 100644
+--- a/DeviceGateway/connectbinding/ConnectBinding.c
++++ b/DeviceGateway/connectbinding/ConnectBinding.c
+@@ -63,6 +63,17 @@ static _Atomic uint64_t cgb_target = 0;
+ static _Atomic int32_t cgb_bind_ok = 0;
+ static _Atomic int32_t cgb_bind_fail = 0;
+ 
++// 0008 diagnostics. `cgb_enter` counts every call that actually reaches this
++// function, whether or not it matches the armed target. That is the single
++// fact 0007 could not answer: a silent run is either "the interposer is never
++// called" or "it is called but never matches", and the two need different
++// fixes. Match failures are also counted separately and the first
++// CGB_MISS_TRACE_BUDGET of them are logged in full.
++#define CGB_MISS_TRACE_BUDGET 32
++static _Atomic int32_t cgb_enter = 0;
++static _Atomic int32_t cgb_miss = 0;
++static _Atomic int32_t cgb_miss_budget = CGB_MISS_TRACE_BUDGET;
++
+ static void cgb_resolve(void) {
+     cgb_real_connect = (int (*)(int, const struct sockaddr *, socklen_t))
+         dlsym(RTLD_NEXT, "connect");
+@@ -104,7 +115,110 @@ int32_t cgb_bind_failure_count(void) {
+     return atomic_load(&cgb_bind_fail);
+ }
+ 
++int32_t cgb_enter_count(void) {
++    return atomic_load(&cgb_enter);
++}
++
++int32_t cgb_miss_count(void) {
++    return atomic_load(&cgb_miss);
++}
++
++// Declared up front: cgb_dump_state() reports &cgb_connect.
++static int cgb_connect(int fd, const struct sockaddr *addr, socklen_t len);
++
++// IPv4 addresses are carried in network byte order, so the low byte is the
++// first dotted octet on every host endianness.
++static void cgb_format_ipv4(uint32_t ip, char *buf, size_t cap) {
++    snprintf(buf, cap, "%u.%u.%u.%u",
++             (unsigned)(ip & 0xff), (unsigned)((ip >> 8) & 0xff),
++             (unsigned)((ip >> 16) & 0xff), (unsigned)((ip >> 24) & 0xff));
++}
++
++// Logs a connect() that was allowed through untouched. The budget is consumed
++// only here, so a noisy process cannot flood the log, and once it is exhausted
++// cgb_miss still keeps counting.
++static void cgb_trace_passthrough(const char *reason, int fd,
++                                  const struct sockaddr *addr, socklen_t len,
++                                  uint32_t want_ip, int32_t ifindex) {
++    atomic_fetch_add_explicit(&cgb_miss, 1, memory_order_relaxed);
++
++    int32_t budget = atomic_fetch_sub(&cgb_miss_budget, 1);
++    if (budget <= 0) {
++        return;
++    }
++
++    char want[24];
++    cgb_format_ipv4(want_ip, want, sizeof want);
++    int family = addr != NULL ? (int)addr->sa_family : -1;
++
++    if (addr != NULL && addr->sa_family == AF_INET &&
++        len >= (socklen_t)sizeof(struct sockaddr_in)) {
++        const struct sockaddr_in *sin = (const struct sockaddr_in *)addr;
++        char dst[24];
++        cgb_format_ipv4(sin->sin_addr.s_addr, dst, sizeof dst);
++        fprintf(stderr,
++                "[minimuxer] [bind] passthrough #%d reason=%s fd=%d family=%d len=%u target=%s:%u want=%s ifindex=%d\n",
++                (int)(CGB_MISS_TRACE_BUDGET - budget), reason, fd, family,
++                (unsigned)len, dst, (unsigned)ntohs(sin->sin_port),
++                want, ifindex);
++        return;
++    }
++
++    fprintf(stderr,
++            "[minimuxer] [bind] passthrough #%d reason=%s fd=%d family=%d len=%u target=n/a want=%s ifindex=%d\n",
++            (int)(CGB_MISS_TRACE_BUDGET - budget), reason, fd, family,
++            (unsigned)len, want, ifindex);
++}
++
++void cgb_dump_state(void) {
++    pthread_once(&cgb_resolve_once, cgb_resolve);
++
++    // `&connect` here is exactly the value stored as the interpose table's
++    // replacee, so comparing against it tells us whether RTLD_DEFAULT sees the
++    // same definition the table was built from.
++    void *self = (void *)(uintptr_t)&cgb_connect;
++    void *replacee = (void *)(uintptr_t)&connect;
++    void *def = dlsym(RTLD_DEFAULT, "connect");
++    void *nxt = dlsym(RTLD_NEXT, "connect");
++    void *resolved = (void *)(uintptr_t)cgb_real_connect;
++
++    uint64_t target = atomic_load_explicit(&cgb_target, memory_order_acquire);
++    int32_t ifindex = (int32_t)(uint32_t)target;
++    uint32_t want_ip = (uint32_t)(target >> 32);
++    char want[24];
++    if (want_ip != 0) {
++        cgb_format_ipv4(want_ip, want, sizeof want);
++    } else {
++        snprintf(want, sizeof want, "none");
++    }
++
++    // Address equality against RTLD_DEFAULT is reported as an observation. On
++    // its own it neither proves nor disproves that dyld rewired the bind sites:
++    // dlsym lookup and interpose application are separate mechanisms, and a
++    // non-zero cgb_enter is the only direct evidence that this function runs.
++    fprintf(stderr,
++            "[minimuxer] [bind] state dump\n"
++            "  • &cgb_connect: %p\n"
++            "  • interpose replacee (&connect): %p\n"
++            "  • dlsym(RTLD_DEFAULT, connect): %p\n"
++            "  • dlsym(RTLD_NEXT, connect): %p\n"
++            "  • resolved real connect: %p\n"
++            "  • RTLD_DEFAULT == &cgb_connect: %d (observation only)\n"
++            "  • RTLD_DEFAULT == &connect: %d (observation only)\n"
++            "  • armed target: %s ifindex=%d enter=%d miss=%d bound=%d fail=%d\n",
++            self, replacee, def, nxt, resolved,
++            def == self ? 1 : 0,
++            def == replacee ? 1 : 0,
++            want, ifindex,
++            (int)atomic_load(&cgb_enter), (int)atomic_load(&cgb_miss),
++            (int)atomic_load(&cgb_bind_ok), (int)atomic_load(&cgb_bind_fail));
++}
++
+ static int cgb_connect(int fd, const struct sockaddr *addr, socklen_t len) {
++    // Unconditional, first thing: this counter is the only direct evidence
++    // that dyld routed a connect() call here at all.
++    atomic_fetch_add_explicit(&cgb_enter, 1, memory_order_relaxed);
++
+     pthread_once(&cgb_resolve_once, cgb_resolve);
+ 
+     if (cgb_real_connect == NULL) {
+@@ -121,8 +235,17 @@ static int cgb_connect(int fd, const struct sockaddr *addr, socklen_t len) {
+     int32_t ifindex = (int32_t)(uint32_t)target;
+     uint32_t want_ip = (uint32_t)(target >> 32);
+ 
+-    if (ifindex > 0 && want_ip != 0 && addr != NULL &&
+-        addr->sa_family == AF_INET && len >= (socklen_t)sizeof(struct sockaddr_in)) {
++    const char *miss_reason = NULL;
++
++    if (ifindex <= 0 || want_ip == 0) {
++        miss_reason = "disarmed";
++    } else if (addr == NULL) {
++        miss_reason = "null-addr";
++    } else if (addr->sa_family != AF_INET) {
++        miss_reason = "family";
++    } else if (len < (socklen_t)sizeof(struct sockaddr_in)) {
++        miss_reason = "short-sockaddr";
++    } else {
+         const struct sockaddr_in *sin = (const struct sockaddr_in *)addr;
+         if (sin->sin_addr.s_addr == want_ip) {
+             // Scope every port on this peer: lockdownd (62078), remote pairing
+@@ -146,9 +269,15 @@ static int cgb_connect(int fd, const struct sockaddr *addr, socklen_t len) {
+                         ifindex, saved);
+                 errno = saved;
+             }
++        } else {
++            miss_reason = "addr-mismatch";
+         }
+     }
+ 
++    if (miss_reason != NULL) {
++        cgb_trace_passthrough(miss_reason, fd, addr, len, want_ip, ifindex);
++    }
++
+     return cgb_real_connect(fd, addr, len);
+ }
+ 
+diff --git a/DeviceGateway/connectbinding/include/ConnectBinding.h b/DeviceGateway/connectbinding/include/ConnectBinding.h
+index af0964c..64456a3 100644
+--- a/DeviceGateway/connectbinding/include/ConnectBinding.h
++++ b/DeviceGateway/connectbinding/include/ConnectBinding.h
+@@ -30,6 +30,20 @@ int32_t cgb_bound_count(void);
+ /// Number of connect() calls that matched the target but failed to scope.
+ int32_t cgb_bind_failure_count(void);
+ 
++/// Number of connect() calls that reached the interposer at all, matched or
++/// not. Zero after a run in which connections were attempted means dyld never
++/// routed them here — the interposition did not take effect.
++int32_t cgb_enter_count(void);
++
++/// Number of connect() calls that reached the interposer but were passed
++/// through unmodified (reason is logged for the first 32 of them).
++int32_t cgb_miss_count(void);
++
++/// One-shot snapshot of the interposer's view of the process: function
++/// addresses, what dlsym resolves for "connect", the armed target and the
++/// counters so far. Diagnostics only; it changes no state.
++void cgb_dump_state(void);
++
+ #ifdef __cplusplus
+ }
+ #endif
+diff --git a/Sources/Services/DeviceConnectionManager.swift b/Sources/Services/DeviceConnectionManager.swift
+index bd7a58a..25749b8 100644
+--- a/Sources/Services/DeviceConnectionManager.swift
++++ b/Sources/Services/DeviceConnectionManager.swift
+@@ -113,6 +113,15 @@ actor DeviceConnectionManager {
+ 
+     @discardableResult
+     func refresh(quietScan: Bool = false) async -> Bool {
++        let result = await refreshBody(quietScan: quietScan)
++        // 0008: every refresh reports the interposer counters once, on a single
++        // line, after all connection attempts for this pass have happened.
++        debugLog("[minimuxer] [bind] counters enter=\(cgb_enter_count()) miss=\(cgb_miss_count()) bound=\(cgb_bound_count()) fail=\(cgb_bind_failure_count())")
++        return result
++    }
++
++    @discardableResult
++    private func refreshBody(quietScan: Bool = false) async -> Bool {
+         let connectionMode = getPreferredConnectionMode()
+         defer { lastConnectionMode = connectionMode }
+ 
+@@ -344,6 +353,9 @@ actor DeviceConnectionManager {
+         connectBindingSignature = current
+         if previous != current {
+             debugLog("[minimuxer] [bind] connect scoping armed — target=\(peer) all-ports (service \(port)) iface=\(tunnel.name)#\(tunnel.interfaceIndex) interposerReady=\(cgb_interposer_ready())")
++            // 0008: one full snapshot at the moment the target is published, so
++            // the runtime addresses can be compared against the Mach-O table.
++            cgb_dump_state()
+         }
+     }
+ 
+-- 
+2.34.1
+
